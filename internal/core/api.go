@@ -194,7 +194,11 @@ func (a *API) recordRateLimit(key string, delay time.Duration) time.Time {
 
 func (a *API) clearRateLimit(key string) {
 	a.rateMu.Lock()
-	delete(a.rateLimits, a.throttleKey(key))
+	k := a.throttleKey(key)
+	// A concurrent successful request must not clear another request's active Retry-After window.
+	if until := a.rateLimits[k]; !until.After(time.Now().UTC()) {
+		delete(a.rateLimits, k)
+	}
 	a.rateMu.Unlock()
 }
 
@@ -215,7 +219,7 @@ func (a *API) requestWithClient(client *http.Client, key, method, path string, b
 		}
 		var ae *APIError
 		if errors.As(err, &ae) {
-			if ae.Status == http.StatusTooManyRequests {
+			if ae.Status == http.StatusTooManyRequests && ae.Code != "machine_cooldown" {
 				originalRetryAfter := ae.RetryAfter
 				until := a.recordRateLimit(key, originalRetryAfter)
 				if originalRetryAfter <= 0 {

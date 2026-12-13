@@ -1,0 +1,11 @@
+/dist/
+/target/
+*.exe
+*.test.exe
+*.ibccbackup
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+# Never commit release-signing private keys.
+*private*.pem
+*private*.key

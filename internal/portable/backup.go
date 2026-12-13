@@ -84,6 +84,9 @@ func ValidateBundle(bundle Bundle) error {
 	if bundle.Format != Format || bundle.Schema != Schema {
 		return fmt.Errorf("unsupported backup format or schema")
 	}
+	if strings.TrimSpace(bundle.AppVersion) == "" {
+		return fmt.Errorf("backup application version is missing")
+	}
 	if bundle.CreatedAt.IsZero() {
 		return fmt.Errorf("backup timestamp is missing")
 	}

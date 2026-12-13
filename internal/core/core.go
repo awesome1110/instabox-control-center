@@ -22,7 +22,7 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "0.9.2"
+const Version = "1.0.0"
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string
@@ -32,10 +32,16 @@ type Machine struct {
 	SSHHost, SSHUsername                                           string
 	SSHPort                                                        int
 	SSHCertificateExpiresAt                                        time.Time
+	SSHCertificateExpiryNotifiedAt                                 time.Time
+	GroupID                                                        string
+	Tags                                                           []string
+	Favorite                                                       bool
 	VCPUs, MemoryMiB, DiskGiB                                      int
 	RuntimeReady                                                   bool
 	CreatedAt, LastStateChange, LastStartedAt, LastPausedAt        time.Time
 	CooldownUntil, CooldownNotifiedAt                              time.Time
+	CooldownWarningNotifiedAt                                      time.Time
+	CooldownWarningPending                                         bool
 	RunStartedAt                                                   time.Time
 	MaxRunMinutes                                                  int
 	CooldownReason                                                 string
@@ -85,14 +91,42 @@ type Task struct {
 	Runs                int            `json:"runs,omitempty"`
 	LastRunAt           time.Time      `json:"lastRunAt,omitempty"`
 }
+type Group struct {
+	ID, Name, Color      string
+	CreatedAt, UpdatedAt time.Time
+}
+
+type SavedView struct {
+	ID, Name, Query, StateFilter, AccountID, GroupID, Tag             string
+	FavoritesOnly, CooldownOnly, StaleOnly, PendingOnly, SSHReadyOnly bool
+	CreatedAt, UpdatedAt                                              time.Time
+}
+
+type NotificationRules struct {
+	CooldownStart, CooldownWarning, CooldownEnd                            bool
+	OperationSuccess, OperationFailure, AccountDegraded, CertificateExpiry bool
+	WarningMinutes                                                         int
+	QuietHoursEnabled                                                      bool
+	QuietStart, QuietEnd, TimeZone                                         string
+}
+
+func DefaultNotificationRules() NotificationRules {
+	return NotificationRules{CooldownStart: true, CooldownWarning: true, CooldownEnd: true, OperationSuccess: true, OperationFailure: true, AccountDegraded: true, CertificateExpiry: true, WarningMinutes: 10, QuietStart: "22:00", QuietEnd: "07:00", TimeZone: "Local"}
+}
+
 type State struct {
-	Machines   []Machine
-	Accounts   []Account
-	Events     []Event
-	Operations []Operation
-	Tasks      []Task
-	Light      bool
-	Poll       int
+	Machines          []Machine
+	Accounts          []Account
+	Events            []Event
+	Operations        []Operation
+	Tasks             []Task
+	Groups            []Group
+	SavedViews        []SavedView
+	Notifications     NotificationRules
+	AutomationPaused  bool
+	UpdateManifestURL string
+	Light             bool
+	Poll              int
 }
 
 // SSHKeyMaterial contains the long-lived account-scoped OpenSSH key pair.
@@ -121,22 +155,23 @@ type CredentialStore interface {
 }
 
 type Engine struct {
-	mu             sync.Mutex
-	st             State
-	store          Store
-	keys           map[string]string
-	api            *API
-	err            string
-	busy           map[string]bool
-	machineBusy    map[string]bool
-	operationSem   map[string]chan struct{}
-	sshRefreshBusy map[string]bool
-	runtimeBase    map[string]time.Duration
-	runtimeAnchor  map[string]time.Time
-	stop           chan struct{}
-	recoveryDone   chan struct{}
-	wg             sync.WaitGroup
-	closed         bool
+	mu                sync.Mutex
+	st                State
+	store             Store
+	keys              map[string]string
+	api               *API
+	err               string
+	busy              map[string]bool
+	machineBusy       map[string]bool
+	operationSem      map[string]chan struct{}
+	sshRefreshBusy    map[string]bool
+	runtimeBase       map[string]time.Duration
+	runtimeAnchor     map[string]time.Time
+	stop              chan struct{}
+	recoveryDone      chan struct{}
+	wg                sync.WaitGroup
+	closed            bool
+	liveWritesEnabled bool // session-scoped; deliberately never persisted
 }
 
 func id() string {
@@ -236,6 +271,9 @@ func NewWithAPI(store Store, api *API) (*Engine, error) {
 		return nil, err
 	}
 	fresh := s.Poll == 0 && len(s.Accounts) == 0 && len(s.Machines) == 0
+	if s.Notifications == (NotificationRules{}) {
+		s.Notifications = DefaultNotificationRules()
+	}
 	if s.Poll == 0 {
 		// A new installation starts empty. Real VPS inventory is populated only
 		// after the user connects an InstaBox workspace and the API returns it.
@@ -347,10 +385,16 @@ func clone(s State) State {
 	n.Machines = append([]Machine(nil), s.Machines...)
 	for i := range n.Machines {
 		n.Machines[i].Sessions = append([]Session(nil), s.Machines[i].Sessions...)
+		n.Machines[i].Tags = append([]string(nil), s.Machines[i].Tags...)
 	}
 	n.Events = append([]Event(nil), s.Events...)
 	n.Operations = append([]Operation(nil), s.Operations...)
 	n.Tasks = append([]Task(nil), s.Tasks...)
+	for i := range n.Tasks {
+		n.Tasks[i].Weekdays = append([]time.Weekday(nil), s.Tasks[i].Weekdays...)
+	}
+	n.Groups = append([]Group(nil), s.Groups...)
+	n.SavedViews = append([]SavedView(nil), s.SavedViews...)
 	return n
 }
 func (e *Engine) Snapshot() (State, string) {
@@ -669,6 +713,10 @@ func (e *Engine) QueueAction(mid, action string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("application is closing")
 	}
+	if !e.liveWritesEnabled {
+		e.mu.Unlock()
+		return fmt.Errorf("live lifecycle writes are disabled for this session; enable Live writes explicitly before submitting or executing scheduled actions")
+	}
 	i := machineIndex(&e.st, mid)
 	if i < 0 {
 		e.mu.Unlock()
@@ -746,6 +794,10 @@ func (e *Engine) recoverInterruptedOperations() {
 	defer e.wg.Done()
 	defer close(e.recoveryDone)
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	ops := append([]Operation(nil), e.st.Operations...)
 	for _, op := range ops {
 		if !activeOperation(op.State) || e.machineBusy[op.MachineID] {
@@ -755,28 +807,41 @@ func (e *Engine) recoverInterruptedOperations() {
 		if key == "" {
 			continue
 		}
-		e.machineBusy[op.MachineID] = true
-		if op.SubmissionPhaseKnown && !op.SubmissionAttempted && op.ProviderID == "" {
-			// The durable phase marker proves no lifecycle POST was started.
-			_ = e.change(func(s *State) error {
-				for i := range s.Operations {
-					if s.Operations[i].ID == op.ID {
-						s.Operations[i].State = "QUEUED"
-						s.Operations[i].Error = "Recovered before submission; validating provider state before the first request."
-						s.Operations[i].UpdatedAt = time.Now().UTC()
-					}
-				}
-				return nil
-			})
-			e.launchOperationLocked(op.ID, key, op.AccountID)
-		} else {
-			e.launchReconciliationLocked(op.ID, key, op.AccountID)
+		if ai := accountIndex(&e.st, op.AccountID); ai >= 0 {
+			a := e.st.Accounts[ai]
+			if !a.Enabled || a.RateLimitedUntil.After(time.Now().UTC()) {
+				continue
+			}
 		}
+		e.machineBusy[op.MachineID] = true
+		if err := e.change(func(s *State) error {
+			for i := range s.Operations {
+				if s.Operations[i].ID == op.ID {
+					s.Operations[i].State = "RECONCILING"
+					s.Operations[i].Error = "Startup recovery is checking provider state only. Pending lifecycle commands are never submitted automatically on startup."
+					s.Operations[i].UpdatedAt = time.Now().UTC()
+				}
+			}
+			return nil
+		}); err != nil {
+			delete(e.machineBusy, op.MachineID)
+			continue
+		}
+		e.launchReconciliationLocked(op.ID, key, op.AccountID)
 	}
 	e.mu.Unlock()
 }
 
 func (e *Engine) launchReconciliationLocked(opID, key, accountID string) {
+	if e.closed {
+		for _, op := range e.st.Operations {
+			if op.ID == opID {
+				delete(e.machineBusy, op.MachineID)
+				break
+			}
+		}
+		return
+	}
 	sem := e.accountSemaphoreLocked(accountID)
 	e.wg.Add(1)
 	go func() {
@@ -818,6 +883,15 @@ func (e *Engine) markSubmissionAttempted(opID string) error {
 }
 
 func (e *Engine) launchOperationLocked(opID, key, accountID string) {
+	if e.closed {
+		for _, op := range e.st.Operations {
+			if op.ID == opID {
+				delete(e.machineBusy, op.MachineID)
+				break
+			}
+		}
+		return
+	}
 	sem := e.accountSemaphoreLocked(accountID)
 	e.wg.Add(1)
 	go func() {
@@ -1122,7 +1196,7 @@ func (e *Engine) ReconcileOperation(opID string) error {
 		return fmt.Errorf("operation is already being checked")
 	}
 	e.machineBusy[op.MachineID] = true
-	_ = e.change(func(s *State) error {
+	if err := e.change(func(s *State) error {
 		for i := range s.Operations {
 			if s.Operations[i].ID == opID {
 				s.Operations[i].State = "RECONCILING"
@@ -1131,7 +1205,11 @@ func (e *Engine) ReconcileOperation(opID string) error {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		delete(e.machineBusy, op.MachineID)
+		e.mu.Unlock()
+		return err
+	}
 	e.launchReconciliationLocked(opID, key, op.AccountID)
 	e.mu.Unlock()
 	return nil
@@ -1164,7 +1242,11 @@ func (e *Engine) reconcileOperationBody(opID, key string) {
 		remote, err := e.api.Machine(key, op.ProviderMachineID)
 		if err != nil {
 			e.recordAccountAPIError(op.AccountID, err)
-			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not read current provider state. No lifecycle request was sent again. "+err.Error(), nil)
+			state := "RECONCILIATION_REQUIRED"
+			if isWorkspaceRateLimitError(err) {
+				state = "INTERRUPTED"
+			}
+			e.finishOperation(opID, state, "Could not read current provider state. Read-only reconciliation will be deferred when rate-limited. No lifecycle request was sent again. "+err.Error(), nil)
 			return
 		}
 		if remote.OperationID != "" {
@@ -1191,7 +1273,11 @@ func (e *Engine) reconcileOperationBody(opID, key string) {
 	providerOp, err := e.api.Operation(key, op.ProviderID)
 	if err != nil {
 		e.recordAccountAPIError(op.AccountID, err)
-		e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not confirm provider operation. No lifecycle request was resubmitted. "+err.Error(), nil)
+		state := "RECONCILIATION_REQUIRED"
+		if isWorkspaceRateLimitError(err) {
+			state = "INTERRUPTED"
+		}
+		e.finishOperation(opID, state, "Could not confirm provider operation. Read-only reconciliation will be deferred when rate-limited. No lifecycle request was resubmitted. "+err.Error(), nil)
 		return
 	}
 	if providerOp.ID != "" && providerOp.ID != op.ProviderID || providerOp.MachineID != "" && providerOp.MachineID != op.ProviderMachineID {
@@ -1211,7 +1297,11 @@ func (e *Engine) reconcileOperationBody(opID, key string) {
 		remote, getErr := e.api.Machine(key, op.ProviderMachineID)
 		if getErr != nil {
 			e.recordAccountAPIError(op.AccountID, getErr)
-			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation succeeded but final machine state could not be read: "+getErr.Error(), nil)
+			state := "RECONCILIATION_REQUIRED"
+			if isWorkspaceRateLimitError(getErr) {
+				state = "INTERRUPTED"
+			}
+			e.finishOperation(opID, state, "Provider operation succeeded but final machine state could not be read; read-only verification will be deferred when rate-limited: "+getErr.Error(), nil)
 			return
 		}
 		target, _ := operationStates(op.Action)
@@ -1261,14 +1351,23 @@ func (e *Engine) ResolveOperation(opID, resolution string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("operation not found")
 	}
-	if op.State != "RECONCILIATION_REQUIRED" && op.State != "INTERRUPTED" {
+	if op.State != "RECONCILIATION_REQUIRED" && op.State != "INTERRUPTED" && op.State != "TIMED_OUT" {
 		e.mu.Unlock()
 		return fmt.Errorf("only unresolved operations can be manually resolved")
+	}
+	if resolution != "COMPLETED" && resolution != "NOT_APPLIED" {
+		e.mu.Unlock()
+		return fmt.Errorf("resolution must be COMPLETED or NOT_APPLIED")
 	}
 	key := e.keys[op.AccountID]
 	if key == "" {
 		e.mu.Unlock()
 		return fmt.Errorf("reconnect the owning workspace before resolving")
+	}
+	if ai := accountIndex(&e.st, op.AccountID); ai >= 0 && e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		until := e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST")
+		e.mu.Unlock()
+		return fmt.Errorf("workspace API rate limit remains active until %s", until)
 	}
 	if e.machineBusy[op.MachineID] {
 		e.mu.Unlock()
@@ -1303,11 +1402,6 @@ func (e *Engine) ResolveOperation(opID, resolution string) error {
 			return fmt.Errorf("cannot close as not applied: provider state is %s or an operation ID exists", state)
 		}
 		e.finishOperation(opID, "NOT_APPLIED", "User explicitly closed this ambiguous request after fresh provider state matched the original state; no retry was issued.", &remote)
-	default:
-		e.mu.Lock()
-		delete(e.machineBusy, op.MachineID)
-		e.mu.Unlock()
-		return fmt.Errorf("resolution must be COMPLETED or NOT_APPLIED")
 	}
 	return nil
 }
@@ -1578,6 +1672,30 @@ func (e *Engine) MarkSSHReconnectLaunched(mid string, success bool, detail strin
 	})
 }
 
+func (e *Engine) PendingCooldownWarnings() []Machine {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []Machine
+	for _, m := range e.st.Machines {
+		if m.CooldownWarningPending {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (e *Engine) MarkCooldownWarningDelivered(mid string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		if i := machineIndex(s, mid); i >= 0 {
+			s.Machines[i].CooldownWarningPending = false
+			return nil
+		}
+		return fmt.Errorf("machine not found")
+	})
+}
+
 func (e *Engine) PendingCooldownNotifications() []Machine {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1793,8 +1911,39 @@ func writeSSHMaterial(path, value string) error {
 	if err != nil {
 		return err
 	}
+
+	// Windows Rename does not reliably replace an existing file. Move the old
+	// file aside first, then restore it if promoting the new file fails.
+	var previous string
+	if _, statErr := os.Stat(path); statErr == nil {
+		backup, createErr := os.CreateTemp(filepath.Dir(path), ".instabox-ssh-previous-*.tmp")
+		if createErr != nil {
+			return createErr
+		}
+		previous = backup.Name()
+		if closeErr := backup.Close(); closeErr != nil {
+			_ = os.Remove(previous)
+			return closeErr
+		}
+		if removeErr := os.Remove(previous); removeErr != nil {
+			return removeErr
+		}
+		if err = os.Rename(path, previous); err != nil {
+			return fmt.Errorf("could not preserve existing SSH material: %w", err)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
 	if err = os.Rename(tmpName, path); err != nil {
+		if previous != "" {
+			if restoreErr := os.Rename(previous, path); restoreErr != nil {
+				return fmt.Errorf("could not write SSH material (%v) or restore previous file (%v)", err, restoreErr)
+			}
+		}
 		return err
+	}
+	if previous != "" {
+		_ = os.Remove(previous)
 	}
 	ok = true
 	return nil
@@ -1877,6 +2026,7 @@ func (e *Engine) GenerateSSHConfig(mid, alias, configPath string) error {
 		m.SSHPrivateKeyPath, m.SSHCertificatePath, m.SSHKnownHostsPath = privatePath, certificatePath, knownHostsPath
 		m.SSHHost, m.SSHUsername, m.SSHPort = conn.Host, conn.Username, conn.Port
 		m.SSHCertificateExpiresAt = conn.ExpiresAt
+		m.SSHCertificateExpiryNotifiedAt = time.Time{}
 		addEvent(s, m.Name, "SSH configuration", "SUCCESS · direct API certificate issued and OpenSSH alias updated", time.Now().UTC())
 		return nil
 	})
@@ -1951,6 +2101,7 @@ func (e *Engine) RefreshSSHCertificate(mid string) error {
 		s.Machines[idx].SSHPort = conn.Port
 		s.Machines[idx].SSHUsername = conn.Username
 		s.Machines[idx].SSHCertificateExpiresAt = conn.ExpiresAt
+		s.Machines[idx].SSHCertificateExpiryNotifiedAt = time.Time{}
 		s.Machines[idx].SSHCertificatePath = certPath
 		s.Machines[idx].SSHKnownHostsPath = knownHostsPath
 		return nil
@@ -2337,9 +2488,14 @@ func (e *Engine) ReplaceAccountKey(aid, key string) error {
 	return nil
 }
 
+func isWorkspaceRateLimitError(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == 429 && ae.Code != "machine_cooldown"
+}
+
 func (e *Engine) recordAccountAPIError(accountID string, err error) {
 	var ae *APIError
-	if !errors.As(err, &ae) || ae.Status != 429 {
+	if !errors.As(err, &ae) || ae.Status != 429 || ae.Code == "machine_cooldown" {
 		return
 	}
 	now := time.Now().UTC()
@@ -2424,6 +2580,8 @@ func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
 			cooldown = cooldown.UTC()
 			if !m.CooldownUntil.Equal(cooldown) {
 				m.CooldownNotifiedAt = time.Time{}
+				m.CooldownWarningNotifiedAt = time.Time{}
+				m.CooldownWarningPending = false
 				m.CooldownNotificationPending = cooldown.After(now)
 				m.SSHReconnectReady = false
 				if cooldown.After(now) {
@@ -2529,7 +2687,7 @@ func (e *Engine) poll(aid, key string) {
 		}
 		a.Next = now.Add(delay)
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == 429 {
+		if errors.As(err, &apiErr) && apiErr.Status == 429 && apiErr.Code != "machine_cooldown" {
 			a.RateLimitedUntil = a.Next
 			a.RateLimitReason = "HTTP 429 · provider rate limit"
 			a.Health = "Rate limited until " + a.RateLimitedUntil.Local().Format("15:04:05 MST")
@@ -2578,23 +2736,36 @@ func (e *Engine) Tick(now time.Time) {
 		}
 	}
 	cooldownDue := false
+	cooldownWarningDue := false
+	warningWindow := time.Duration(e.st.Notifications.WarningMinutes) * time.Minute
 	for _, m := range e.st.Machines {
 		if !m.CooldownUntil.IsZero() && !now.Before(m.CooldownUntil) && m.CooldownNotifiedAt.IsZero() {
 			cooldownDue = true
 		}
-	}
-	for _, t := range e.st.Tasks {
-		if t.Enabled && !now.Before(t.At) {
-			due = true
+		if warningWindow > 0 && m.CooldownUntil.After(now) && m.CooldownUntil.Sub(now) <= warningWindow && m.CooldownWarningNotifiedAt.IsZero() {
+			cooldownWarningDue = true
 		}
 	}
-	if cooldownDue {
+	if !e.st.AutomationPaused {
+		for _, t := range e.st.Tasks {
+			if t.Enabled && !now.Before(t.At) {
+				due = true
+			}
+		}
+	}
+	if cooldownDue || cooldownWarningDue {
 		due = true
 	}
 	if due {
 		_ = e.change(func(s *State) error {
 			for i := range s.Machines {
 				m := &s.Machines[i]
+				warning := time.Duration(s.Notifications.WarningMinutes) * time.Minute
+				if warning > 0 && m.CooldownUntil.After(now) && m.CooldownUntil.Sub(now) <= warning && m.CooldownWarningNotifiedAt.IsZero() {
+					m.CooldownWarningNotifiedAt = now.UTC()
+					m.CooldownWarningPending = true
+					addEvent(s, m.Name, "Runtime cooldown", "COOLDOWN EXPIRY WARNING · "+m.CooldownUntil.Local().Format("2006-01-02 15:04:05 MST"), now)
+				}
 				if !m.CooldownUntil.IsZero() && !now.Before(m.CooldownUntil) && m.CooldownNotifiedAt.IsZero() {
 					m.CooldownNotifiedAt = now.UTC()
 					m.CooldownNotificationPending = true
@@ -2620,7 +2791,7 @@ func (e *Engine) Tick(now time.Time) {
 			}
 			for i := range s.Tasks {
 				t := &s.Tasks[i]
-				if !t.Enabled || now.Before(t.At) {
+				if !t.Enabled || now.Before(t.At) || s.AutomationPaused {
 					continue
 				}
 				dueAt := t.At
@@ -2646,6 +2817,10 @@ func (e *Engine) Tick(now time.Time) {
 					addEvent(s, t.Machine, t.Action, "FAILED · MACHINE NOT FOUND", now)
 					continue
 				}
+				if !m.Demo && !e.liveWritesEnabled {
+					addEvent(s, t.Machine, t.Action, "SKIPPED · LIVE WRITES WERE NOT ENABLED FOR THIS SESSION", now)
+					continue
+				}
 				if m.Demo {
 					if err := act(s, t.Machine, t.Action, now); err != nil {
 						addEvent(s, m.Name, t.Action, "FAILED · "+err.Error(), now)
@@ -2663,8 +2838,36 @@ func (e *Engine) Tick(now time.Time) {
 			}
 		}
 	}
+	// Retry deferred startup reconciliation after a workspace rate limit expires or
+	// after the user reconnects its credential. This path is read-only and never submits a lifecycle command.
+	for _, op := range e.st.Operations {
+		deferredPending := op.State == "WAITING_FOR_PROVIDER" && now.Sub(op.UpdatedAt) >= 30*time.Second
+		if (op.State != "INTERRUPTED" && !deferredPending) || e.machineBusy[op.MachineID] {
+			continue
+		}
+		key := e.keys[op.AccountID]
+		ai := accountIndex(&e.st, op.AccountID)
+		if key == "" || ai < 0 || !e.st.Accounts[ai].Enabled || e.st.Accounts[ai].RateLimitedUntil.After(now) {
+			continue
+		}
+		e.machineBusy[op.MachineID] = true
+		if err := e.change(func(s *State) error {
+			for i := range s.Operations {
+				if s.Operations[i].ID == op.ID {
+					s.Operations[i].State = "RECONCILING"
+					s.Operations[i].Error = "Deferred read-only provider reconciliation resumed; no lifecycle request will be sent."
+					s.Operations[i].UpdatedAt = now.UTC()
+				}
+			}
+			return nil
+		}); err != nil {
+			delete(e.machineBusy, op.MachineID)
+			continue
+		}
+		e.launchReconciliationLocked(op.ID, key, op.AccountID)
+	}
 	for _, a := range e.st.Accounts {
-		if !a.Demo && a.Enabled && !e.busy[a.ID] && e.keys[a.ID] != "" && !now.Before(a.Next) {
+		if !a.Demo && a.Enabled && !a.RateLimitedUntil.After(now) && !e.busy[a.ID] && e.keys[a.ID] != "" && !now.Before(a.Next) {
 			e.busy[a.ID] = true
 			e.wg.Add(1)
 			go e.poll(a.ID, e.keys[a.ID])
@@ -2827,6 +3030,12 @@ func (e *Engine) ExportPortableSnapshot() (PortableSnapshot, error) {
 
 // ValidatePortableSnapshot performs side-effect-free validation for restore previews.
 func ValidatePortableSnapshot(in PortableSnapshot) error {
+	if err := ValidateProductState(in.State); err != nil {
+		return fmt.Errorf("migration backup product settings are invalid: %w", err)
+	}
+	if in.State.Notifications.WarningMinutes < 0 || in.State.Notifications.WarningMinutes > 1440 {
+		return fmt.Errorf("migration backup contains an invalid notification warning interval")
+	}
 	if in.State.Poll < 5 || in.State.Poll > 120 {
 		return fmt.Errorf("migration backup has an invalid polling interval")
 	}
@@ -2880,17 +3089,50 @@ func ValidatePortableSnapshot(in PortableSnapshot) error {
 			return fmt.Errorf("migration backup contains an unsupported SSH key format")
 		}
 	}
+	taskIDs := map[string]bool{}
 	for _, task := range in.State.Tasks {
-		if task.ID == "" || !machineIDs[task.Machine] {
-			return fmt.Errorf("migration backup contains a schedule referencing an unknown VPS")
+		if task.ID == "" || taskIDs[task.ID] || task.Demo || !machineIDs[task.Machine] {
+			return fmt.Errorf("migration backup contains an invalid schedule or a schedule referencing an unknown VPS")
+		}
+		taskIDs[task.ID] = true
+		if task.Action != "Pause" && task.Action != "Resume" {
+			return fmt.Errorf("migration backup contains an unsupported scheduled action")
+		}
+		recurrence := strings.ToUpper(task.Recurrence)
+		if recurrence != "" && recurrence != "ONCE" && recurrence != "DAILY" && recurrence != "WEEKLY" {
+			return fmt.Errorf("migration backup contains an unsupported schedule recurrence")
+		}
+		if recurrence == "DAILY" || recurrence == "WEEKLY" {
+			if _, err := NextScheduledOccurrence(time.Now(), recurrence, task.TimeZone, task.LocalTime, task.Weekdays); err != nil {
+				return fmt.Errorf("migration backup contains an invalid schedule: %w", err)
+			}
 		}
 	}
+	opIDs := map[string]bool{}
 	for _, op := range in.State.Operations {
-		if op.ID == "" || op.MachineID == "" || !machineIDs[op.MachineID] {
-			return fmt.Errorf("migration backup contains an operation referencing an unknown VPS")
+		if op.ID == "" || opIDs[op.ID] || op.MachineID == "" || !machineIDs[op.MachineID] {
+			return fmt.Errorf("migration backup contains an invalid operation or an operation referencing an unknown VPS")
+		}
+		opIDs[op.ID] = true
+		if op.Action != "Pause" && op.Action != "Resume" {
+			return fmt.Errorf("migration backup contains an unsupported lifecycle action")
+		}
+		if mi := machineIndex(&in.State, op.MachineID); mi >= 0 {
+			m := in.State.Machines[mi]
+			if op.AccountID != "" && op.AccountID != m.Account || op.ProviderMachineID != "" && op.ProviderMachineID != m.ProviderID {
+				return fmt.Errorf("migration backup contains a cross-workspace operation reference")
+			}
 		}
 	}
 	return nil
+}
+
+func withRollbackError(cause error, rollbackErrs ...error) error {
+	joined := errors.Join(rollbackErrs...)
+	if joined != nil {
+		return fmt.Errorf("%w; rollback was incomplete: %v", cause, joined)
+	}
+	return cause
 }
 
 // RestorePortableSnapshot imports a decrypted, already-authenticated migration payload.
@@ -2924,15 +3166,24 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		existed bool
 	}
 	var changedFiles []priorFile
-	rollbackFiles := func() {
+	rollbackFiles := func() error {
+		var rollbackErrs []error
 		for i := len(changedFiles) - 1; i >= 0; i-- {
 			f := changedFiles[i]
+			var rollbackErr error
 			if f.existed {
-				_ = writeSSHMaterial(f.path, string(f.data))
+				rollbackErr = writeSSHMaterial(f.path, string(f.data))
 			} else {
-				_ = os.Remove(f.path)
+				rollbackErr = os.Remove(f.path)
+				if os.IsNotExist(rollbackErr) {
+					rollbackErr = nil
+				}
+			}
+			if rollbackErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore SSH file %s: %w", f.path, rollbackErr))
 			}
 		}
+		return errors.Join(rollbackErrs...)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -2943,6 +3194,9 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		return err
 	}
 	newState := clone(in.State)
+	if newState.Notifications == (NotificationRules{}) {
+		newState.Notifications = DefaultNotificationRules()
+	}
 	now := time.Now().UTC()
 	for i := range newState.Accounts {
 		a := &newState.Accounts[i]
@@ -2957,11 +3211,13 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		m := &newState.Machines[i]
 		m.Uncertain = true
 		m.CooldownNotificationPending = false
+		m.CooldownWarningPending = false
 		m.SSHReconnectReady = false
 		// A previous one-shot auto-connect arm is session intent, not a durable
 		// migration setting. Require the user to arm it again after restore.
 		m.AutoReconnectSSH = false
 		m.SSHCertificateExpiresAt = time.Time{} // certificates are short-lived and never migrated
+		m.SSHCertificateExpiryNotifiedAt = time.Time{}
 		m.SSHKnownHostsPath = filepath.Join(sshDir, "known_hosts")
 		if ai := accountIndex(&newState, m.Account); ai >= 0 && !newState.Accounts[ai].Enabled {
 			m.Health = "Account disabled"
@@ -2971,24 +3227,20 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		if _, hasKey := in.SSHKeys[m.Account]; hasKey {
 			privatePath, pathErr := accountSSHKeyPath(m.Account)
 			if pathErr != nil {
-				rollbackFiles()
-				return pathErr
+				return withRollbackError(pathErr, rollbackFiles())
 			}
 			for _, path := range []string{privatePath, privatePath + ".pub"} {
 				old, readErr := os.ReadFile(path)
 				if readErr != nil && !os.IsNotExist(readErr) {
-					rollbackFiles()
-					return readErr
+					return withRollbackError(readErr, rollbackFiles())
 				}
 				changedFiles = append(changedFiles, priorFile{path: path, data: old, existed: readErr == nil})
 			}
 			if err = writeSSHMaterial(privatePath, string(in.SSHKeys[m.Account].Private)); err != nil {
-				rollbackFiles()
-				return err
+				return withRollbackError(err, rollbackFiles())
 			}
 			if err = writeSSHMaterial(privatePath+".pub", string(in.SSHKeys[m.Account].Public)); err != nil {
-				rollbackFiles()
-				return err
+				return withRollbackError(err, rollbackFiles())
 			}
 			m.SSHPrivateKeyPath = privatePath
 			m.SSHCertificatePath = privatePath + "-cert.pub"
@@ -3011,8 +3263,7 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 	for aid := range affected {
 		old, loadErr := cs.LoadCredential(aid)
 		if loadErr != nil {
-			rollbackFiles()
-			return fmt.Errorf("could not snapshot existing credential for account %s: %w", aid, loadErr)
+			return withRollbackError(fmt.Errorf("could not snapshot existing credential for account %s: %w", aid, loadErr), rollbackFiles())
 		}
 		if old == "" {
 			old = e.keys[aid]
@@ -3020,21 +3271,26 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		oldCredentials[aid] = old
 		credentialExisted[aid] = old != ""
 	}
-	rollbackCredentials := func() {
+	rollbackCredentials := func() error {
+		var rollbackErrs []error
 		for aid := range affected {
+			var rollbackErr error
 			if credentialExisted[aid] {
-				_ = cs.SaveCredential(aid, oldCredentials[aid])
+				rollbackErr = cs.SaveCredential(aid, oldCredentials[aid])
 			} else {
-				_ = cs.DeleteCredential(aid)
+				rollbackErr = cs.DeleteCredential(aid)
+			}
+			if rollbackErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("restore credential for %s: %w", aid, rollbackErr))
 			}
 		}
+		return errors.Join(rollbackErrs...)
 	}
 	newKeys := make(map[string]string, len(in.Credentials))
 	for aid, secret := range in.Credentials {
 		if err = cs.SaveCredential(aid, secret); err != nil {
-			rollbackCredentials()
-			rollbackFiles()
-			return fmt.Errorf("could not restore API credential for account %s: %w", aid, err)
+			cause := fmt.Errorf("could not restore API credential for account %s: %w", aid, err)
+			return withRollbackError(cause, rollbackCredentials(), rollbackFiles())
 		}
 		newKeys[aid] = secret
 	}
@@ -3042,9 +3298,8 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 	for _, account := range e.st.Accounts {
 		if _, keep := newKeys[account.ID]; !keep {
 			if err = cs.DeleteCredential(account.ID); err != nil {
-				rollbackCredentials()
-				rollbackFiles()
-				return fmt.Errorf("could not remove replaced workspace credential %s: %w", account.ID, err)
+				cause := fmt.Errorf("could not remove replaced workspace credential %s: %w", account.ID, err)
+				return withRollbackError(cause, rollbackCredentials(), rollbackFiles())
 			}
 		}
 	}
@@ -3058,12 +3313,11 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 	}
 	newState.Events = append([]Event{{At: now, Machine: "Application", Action: "Import migration backup", Result: "RESTORED · API credentials imported · provider states marked uncertain"}}, newState.Events...)
 	if err = e.change(func(s *State) error { *s = newState; return nil }); err != nil {
-		rollbackCredentials()
-		rollbackFiles()
-		return err
+		return withRollbackError(err, rollbackCredentials(), rollbackFiles())
 	}
 
 	e.keys = newKeys
+	e.liveWritesEnabled = false // restoring credentials/data always returns the session to read-only mode
 	e.runtimeBase = map[string]time.Duration{}
 	e.runtimeAnchor = map[string]time.Time{}
 	for _, m := range e.st.Machines {
@@ -3132,6 +3386,12 @@ func (e *Engine) Restore(path string) error {
 		return fmt.Errorf("restored database has an invalid polling interval")
 	}
 	purgeDemoState(&next)
+	if err := ValidateProductState(next); err != nil {
+		return fmt.Errorf("restored database product settings are invalid: %w", err)
+	}
+	if next.Notifications == (NotificationRules{}) {
+		next.Notifications = DefaultNotificationRules()
+	}
 	now := time.Now().UTC()
 	e.keys = map[string]string{}
 	e.busy = map[string]bool{}
@@ -3175,6 +3435,7 @@ func (e *Engine) Restore(path string) error {
 	}
 	next.Events = append([]Event{{At: now, Machine: "Application", Action: "Restore database", Result: "RESTORED FROM BACKUP · PROVIDER STATES MARKED UNCERTAIN"}}, next.Events...)
 	e.st = next
+	e.liveWritesEnabled = false
 	for i := range e.st.Machines {
 		e.resetRuntimeAnchorLocked(e.st.Machines[i].ID, now)
 	}

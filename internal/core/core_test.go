@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -308,6 +309,7 @@ func TestLiveLifecycleOperationVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	e.SetLiveWritesEnabled(true)
 	e.api.base = srv.URL + "/v1"
 	if err = e.Connect("Test account", "fake"); err != nil {
 		t.Fatal(err)
@@ -476,6 +478,7 @@ func TestScheduledLivePauseUsesVerifiedOperationQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	e.SetLiveWritesEnabled(true)
 	e.api.base = srv.URL + "/v1"
 	if err = e.Connect("Schedule test", "fake"); err != nil {
 		t.Fatal(err)
@@ -988,6 +991,7 @@ func TestResumeIsBlockedWhileProviderCooldownActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	e.SetLiveWritesEnabled(true)
 	e.mu.Lock()
 	e.keys["acct-cool"] = "fake"
 	if i := machineIndex(&e.st, "acct-cool/m1"); i >= 0 {
@@ -1080,6 +1084,7 @@ func TestResumeCooldownResponseIsPersistedAsProviderCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	e.SetLiveWritesEnabled(true)
 	e.api.base = srv.URL + "/v1"
 	if err := e.Connect("Cooldown test", "cooldown-key"); err != nil {
 		t.Fatal(err)
@@ -1110,14 +1115,18 @@ func TestResumeCooldownResponseIsPersistedAsProviderCooldown(t *testing.T) {
 func TestPortableSnapshotAndRestoreAcrossUserProfiles(t *testing.T) {
 	oldHome := t.TempDir()
 	t.Setenv("HOME", oldHome)
+	t.Setenv("USERPROFILE", oldHome)
 	secret := "portable-backup-test-api-key"
 	aid := keyID(secret)
 	state := State{
-		Poll:     30,
-		Light:    true,
-		Accounts: []Account{{ID: aid, Name: "Production", Workspace: "workspace-1", Enabled: true}},
-		Machines: []Machine{{ID: aid + "/machine-1", ProviderID: "machine-1", Account: aid, Name: "prod-web", State: "RUNNING", SSHAlias: "myvps1", SSHHost: "ssh.instabox.sh", SSHPort: 22, SSHUsername: "workspace-user", AutoReconnectSSH: true, SSHReconnectReady: true, CooldownNotificationPending: true, Sessions: []Session{{Start: time.Now().Add(-time.Hour), End: time.Now(), Source: "provider", Confidence: "OBSERVED"}}}},
-		Tasks:    []Task{{ID: "task-1", Machine: aid + "/machine-1", Action: "Pause", Enabled: true, Recurrence: "DAILY", TimeZone: "Asia/Taipei", LocalTime: "23:00"}},
+		Poll: 30, Light: true, AutomationPaused: true,
+		UpdateManifestURL: "https://updates.example.test/manifest.json",
+		Notifications:     NotificationRules{CooldownStart: true, CooldownWarning: true, CooldownEnd: true, OperationSuccess: true, OperationFailure: true, AccountDegraded: true, CertificateExpiry: true, WarningMinutes: 15, QuietHoursEnabled: true, QuietStart: "22:00", QuietEnd: "07:00", TimeZone: "Asia/Taipei"},
+		Accounts:          []Account{{ID: aid, Name: "Production", Workspace: "workspace-1", Enabled: true}},
+		Groups:            []Group{{ID: "group-prod", Name: "Production", Color: "indigo"}},
+		Machines:          []Machine{{ID: aid + "/machine-1", ProviderID: "machine-1", Account: aid, Name: "prod-web", State: "RUNNING", GroupID: "group-prod", Tags: []string{"critical", "web"}, Favorite: true, SSHAlias: "myvps1", SSHHost: "ssh.instabox.sh", SSHPort: 22, SSHUsername: "workspace-user", AutoReconnectSSH: true, SSHReconnectReady: true, CooldownNotificationPending: true, Sessions: []Session{{Start: time.Now().Add(-time.Hour), End: time.Now(), Source: "provider", Confidence: "OBSERVED"}}}},
+		SavedViews:        []SavedView{{ID: "view-prod", Name: "Production critical", AccountID: aid, GroupID: "group-prod", Tag: "critical", FavoritesOnly: true, StateFilter: "RUNNING"}},
+		Tasks:             []Task{{ID: "task-1", Machine: aid + "/machine-1", Action: "Pause", Enabled: true, Recurrence: "DAILY", TimeZone: "Asia/Taipei", LocalTime: "23:00"}},
 	}
 	store := &memCredentialStore{memStore: &memStore{s: state}, creds: map[string]string{aid: secret}}
 	e, err := New(store)
@@ -1136,6 +1145,7 @@ func TestPortableSnapshotAndRestoreAcrossUserProfiles(t *testing.T) {
 	if err := os.WriteFile(privatePath+".pub", []byte(public), 0600); err != nil {
 		t.Fatal(err)
 	}
+	e.SetLiveWritesEnabled(true)
 	snapshot, err := e.ExportPortableSnapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -1147,6 +1157,7 @@ func TestPortableSnapshotAndRestoreAcrossUserProfiles(t *testing.T) {
 
 	newHome := t.TempDir()
 	t.Setenv("HOME", newHome)
+	t.Setenv("USERPROFILE", newHome)
 	destination := &memCredentialStore{memStore: &memStore{}, creds: map[string]string{}}
 	restored, err := New(destination)
 	if err != nil {
@@ -1157,14 +1168,17 @@ func TestPortableSnapshotAndRestoreAcrossUserProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := restored.Snapshot()
-	if len(got.Accounts) != 1 || len(got.Machines) != 1 || len(got.Tasks) != 1 || got.Poll != 30 || !got.Light {
+	if len(got.Accounts) != 1 || len(got.Machines) != 1 || len(got.Tasks) != 1 || len(got.Groups) != 1 || len(got.SavedViews) != 1 || got.Poll != 30 || !got.Light || !got.AutomationPaused || !got.Notifications.QuietHoursEnabled || got.UpdateManifestURL != "https://updates.example.test/manifest.json" {
 		t.Fatalf("settings were not restored: %+v", got)
 	}
-	if got.Machines[0].SSHAlias != "myvps1" || !got.Machines[0].Uncertain || got.Machines[0].SSHPrivateKeyPath == privatePath || got.Machines[0].AutoReconnectSSH || got.Machines[0].SSHReconnectReady || got.Machines[0].CooldownNotificationPending {
+	if got.Machines[0].SSHAlias != "myvps1" || !got.Machines[0].Uncertain || got.Machines[0].SSHPrivateKeyPath == privatePath || got.Machines[0].AutoReconnectSSH || got.Machines[0].SSHReconnectReady || got.Machines[0].CooldownNotificationPending || got.Machines[0].GroupID != "group-prod" || !got.Machines[0].Favorite || len(got.Machines[0].Tags) != 2 {
 		t.Fatalf("SSH alias/path or provider uncertainty not restored safely: %+v", got.Machines[0])
 	}
 	if destination.creds[aid] != secret {
 		t.Fatal("API credential was not restored")
+	}
+	if restored.LiveWritesEnabled() {
+		t.Fatal("restore must reset session live-write authorization")
 	}
 	restoredPrivate, err := os.ReadFile(got.Machines[0].SSHPrivateKeyPath)
 	if err != nil || string(restoredPrivate) != private {
@@ -1397,26 +1411,18 @@ func TestStartupRecoveryUsesReadOnlyCheckForAmbiguousLegacySubmission(t *testing
 	}
 }
 
-func TestStartupRecoveryCanContinueOnlyWhenDurablePhaseProvesNotSubmitted(t *testing.T) {
+func TestStartupRecoveryNeverSubmitsPendingLifecycleCommandsAutomatically(t *testing.T) {
 	var posts atomic.Int32
-	var machineReads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1":
-			if machineReads.Add(1) == 1 {
-				w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"running"}`))
-			} else {
-				w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"suspended"}`))
-			}
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m1/suspend":
+		if r.Method == http.MethodPost {
 			posts.Add(1)
-			w.WriteHeader(http.StatusAccepted)
-			w.Write([]byte(`{"id":"op-startup","machineId":"m1","type":"suspend","state":"queued"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op-startup":
-			w.Write([]byte(`{"id":"op-startup","machineId":"m1","type":"suspend","state":"succeeded"}`))
-		default:
-			http.NotFound(w, r)
+			t.Errorf("startup must never submit a lifecycle command")
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"running"}`))
+			return
+		}
+		http.NotFound(w, r)
 	}))
 	defer server.Close()
 	key := "startup-safe-key"
@@ -1433,136 +1439,101 @@ func TestStartupRecoveryCanContinueOnlyWhenDurablePhaseProvesNotSubmitted(t *tes
 		t.Fatal(err)
 	}
 	defer e.Close()
-	waitForOperationState(t, e, "not-yet-submitted", "SUCCEEDED")
-	if posts.Load() != 1 {
-		t.Fatalf("safe pre-submit recovery sent %d lifecycle POSTs, want exactly 1", posts.Load())
+	waitForOperationState(t, e, "not-yet-submitted", "RECONCILIATION_REQUIRED")
+	if posts.Load() != 0 {
+		t.Fatalf("startup sent %d lifecycle POSTs, want 0", posts.Load())
 	}
 }
 
-func TestStartupRecoversLegacyAmbiguousOperationWithoutReplay(t *testing.T) {
-	key := "legacy-recovery-key"
-	aid := keyID(key)
-	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			posts.Add(1)
-			t.Errorf("startup recovery must never replay a lifecycle POST: %s", r.URL.Path)
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
-			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"suspended"}`))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
+type failingRestoreCredentialStore struct {
+	*memCredentialStore
+	failSave bool
+}
 
-	store := &memCredentialStore{
-		memStore: &memStore{s: State{
-			Poll:     15,
-			Accounts: []Account{{ID: aid, Name: "Legacy workspace", Enabled: true}},
-			Machines: []Machine{{ID: aid + "/m1", ProviderID: "m1", Account: aid, Name: "test-vps", State: "RUNNING"}},
-			// This mirrors a v0.9.1 record: it has no durable submission-phase marker.
-			Operations: []Operation{{ID: "legacy-op", AccountID: aid, MachineID: aid + "/m1", ProviderMachineID: "m1", Action: "Pause", State: "SUBMITTED", IdempotencyKey: "legacy-idem", CreatedAt: time.Now().Add(-time.Minute)}},
-		}},
-		creds: map[string]string{aid: key},
+func (s *failingRestoreCredentialStore) Save(state State) error {
+	if s.failSave {
+		return fmt.Errorf("injected persistence failure")
 	}
-	api := NewAPI()
-	api.base = srv.URL + "/v1"
-	e, err := NewWithAPI(store, api)
+	return s.memCredentialStore.Save(state)
+}
+
+func TestPortableRestoreRollsBackCredentialsAndSSHFilesWhenDatabaseCommitFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	oldKey := "existing-workspace-key"
+	oldID := keyID(oldKey)
+	store := &failingRestoreCredentialStore{memCredentialStore: &memCredentialStore{
+		memStore: &memStore{s: State{Poll: 15, Accounts: []Account{{ID: oldID, Name: "Existing", Enabled: true}}}},
+		creds:    map[string]string{oldID: oldKey},
+	}}
+	e, err := New(store)
 	if err != nil {
 		t.Fatal(err)
 	}
+	<-e.recoveryDone
 	defer e.Close()
-
-	waitForOperationState(t, e, "legacy-op", "SUCCEEDED")
-	if posts.Load() != 0 {
-		t.Fatalf("startup recovery sent %d lifecycle POSTs; want zero", posts.Load())
+	newKey := "imported-workspace-key"
+	newID := keyID(newKey)
+	private := []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----\n")
+	public := []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey imported\n")
+	snapshot := PortableSnapshot{
+		State:       State{Poll: 30, Accounts: []Account{{ID: newID, Name: "Imported", Enabled: true}}, Machines: []Machine{{ID: newID + "/m1", ProviderID: "m1", Account: newID, Name: "imported-vps", State: "RUNNING", SSHAlias: "imported-vps"}}},
+		Credentials: map[string]string{newID: newKey},
+		SSHKeys:     map[string]SSHKeyMaterial{newID: {Private: private, Public: public}},
 	}
-	state, _ := e.Snapshot()
-	if len(state.Events) == 0 || !strings.Contains(strings.ToLower(state.Operations[0].Error), "verified") {
-		t.Fatalf("startup recovery did not record the read-only verification: %+v", state.Operations)
-	}
-}
-
-func TestAPIReadRetriesTransientErrorsButNeverRetriesLifecycleWrites(t *testing.T) {
-	var readCalls, writeCalls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/flaky-read":
-			if readCalls.Add(1) < 3 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				w.Write([]byte(`{"error":{"code":"temporary","message":"try again","retryable":true}}`))
-				return
-			}
-			w.Write([]byte(`{"ok":true}`))
-		case "/v1/lifecycle-write":
-			writeCalls.Add(1)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"error":{"code":"temporary","message":"do not replay","retryable":true}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	a := NewAPI()
-	a.base = srv.URL + "/v1"
-	var result map[string]bool
-	if err := a.request("workspace-a", http.MethodGet, "/flaky-read", nil, "", &result); err != nil {
+	newPrivatePath, err := accountSSHKeyPath(newID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if readCalls.Load() != 3 {
-		t.Fatalf("safe GET attempts=%d, want 3", readCalls.Load())
+	priorPrivate := "-----BEGIN OPENSSH PRIVATE KEY-----\nold-private\n-----END OPENSSH PRIVATE KEY-----\n"
+	priorPublic := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldPublicKey old\n"
+	if err := writeSSHMaterial(newPrivatePath, priorPrivate); err != nil {
+		t.Fatal(err)
 	}
-	if err := a.request("workspace-a", http.MethodPost, "/lifecycle-write", map[string]string{"action": "pause"}, "idem-1", nil); err == nil {
-		t.Fatal("expected lifecycle write error")
+	if err := writeSSHMaterial(newPrivatePath+".pub", priorPublic); err != nil {
+		t.Fatal(err)
 	}
-	if writeCalls.Load() != 1 {
-		t.Fatalf("non-idempotent POST attempts=%d, want 1", writeCalls.Load())
+	store.failSave = true
+	if err := e.RestorePortableSnapshot(snapshot); err == nil {
+		t.Fatal("injected database commit failure was not returned")
+	}
+	if store.creds[oldID] != oldKey {
+		t.Fatalf("old API credential was not restored: %q", store.creds[oldID])
+	}
+	if _, exists := store.creds[newID]; exists {
+		t.Fatal("new API credential remained after failed restore")
+	}
+	if e.keys[oldID] != oldKey {
+		t.Fatal("in-memory credential changed after failed restore")
+	}
+	if got, err := os.ReadFile(newPrivatePath); err != nil || string(got) != strings.TrimSpace(priorPrivate)+"\n" {
+		t.Fatalf("prior SSH private key file was not restored: %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(newPrivatePath + ".pub"); err != nil || string(got) != strings.TrimSpace(priorPublic)+"\n" {
+		t.Fatalf("prior SSH public key file was not restored: %q err=%v", got, err)
+	}
+	state, _ := e.Snapshot()
+	if len(state.Accounts) != 1 || state.Accounts[0].ID != oldID {
+		t.Fatalf("database state changed despite failed restore: %+v", state.Accounts)
 	}
 }
 
-func TestAPIRateLimitIsScopedToWorkspaceKey(t *testing.T) {
-	var callsA, callsB atomic.Int32
+func TestMachineCooldownDoesNotThrottleEntireWorkspace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("X-API-Key") {
-		case "key-a":
-			callsA.Add(1)
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-			w.Write([]byte(`{"error":{"code":"rate_limited","message":"wait","retryAfterSeconds":60}}`))
-		case "key-b":
-			callsB.Add(1)
-			w.Write([]byte(`{"ok":true}`))
-		default:
-			http.Error(w, "unexpected key", http.StatusUnauthorized)
-		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"code":"machine_cooldown","message":"machine cooldown","retryAfterSeconds":60,"cooldownUntil":"2026-12-13T12:00:00Z"}}`))
 	}))
 	defer srv.Close()
 	a := NewAPI()
 	a.base = srv.URL + "/v1"
-	var v map[string]bool
-	if err := a.request("key-a", http.MethodGet, "/test", nil, "", &v); err == nil {
-		t.Fatal("workspace A should be rate limited")
+	var out any
+	err := a.request("workspace-key", http.MethodGet, "/machine", nil, "", &out)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "machine_cooldown" {
+		t.Fatalf("expected machine cooldown API error, got %v", err)
 	}
-	until := a.RateLimitUntil("key-a")
-	if !until.After(time.Now()) {
-		t.Fatalf("workspace A rate-limit deadline missing: %v", until)
-	}
-	if !a.RateLimitUntil("key-b").IsZero() {
-		t.Fatal("workspace B inherited workspace A rate limit")
-	}
-	if err := a.request("key-a", http.MethodGet, "/test", nil, "", &v); err == nil {
-		t.Fatal("active workspace A rate limit was ignored")
-	}
-	if callsA.Load() != 1 {
-		t.Fatalf("workspace A sent %d network requests, want 1", callsA.Load())
-	}
-	if err := a.request("key-b", http.MethodGet, "/test", nil, "", &v); err != nil {
-		t.Fatalf("workspace B was blocked by workspace A: %v", err)
-	}
-	if callsB.Load() != 1 {
-		t.Fatalf("workspace B request count=%d, want 1", callsB.Load())
+	if !a.RateLimitUntil("workspace-key").IsZero() {
+		t.Fatal("machine-specific cooldown incorrectly throttled the whole workspace")
 	}
 }

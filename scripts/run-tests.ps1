@@ -4,4 +4,7 @@ go test ./...
 if ($LASTEXITCODE -ne 0) { throw 'Unit and mock API tests failed' }
 go vet ./...
 if ($LASTEXITCODE -ne 0) { throw 'go vet failed' }
-Write-Host 'All unit, mock API, scheduler, SSH, backup and static-analysis checks passed.' -ForegroundColor Green
+$env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+go test -c ./internal/core -o "$env:TEMP\instabox-core-windows.test.exe"
+if ($LASTEXITCODE -ne 0) { throw 'Windows core test-binary cross-compilation failed' }
+Write-Host 'Unit, mock API, scheduler, SSH, backup, update, diagnostics and static-analysis checks passed.' -ForegroundColor Green

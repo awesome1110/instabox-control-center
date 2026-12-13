@@ -149,3 +149,42 @@ func TestFailedExportPreservesLastKnownGoodBackup(t *testing.T) {
 		t.Fatalf("last known-good backup no longer verifies: %v", err)
 	}
 }
+
+func TestInspectFileReturnsVerifiedBackupSummary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migration.ibccbackup")
+	if err := WriteFile(path, fixture(), "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	_, summary, err := InspectFile(path, "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.AppVersion != "0.9.1" || summary.Schema != Schema || summary.AccountCount != 1 || summary.SSHIdentityCount != 1 || summary.MachineCount != 0 || summary.SizeBytes <= 0 || summary.CreatedAt.IsZero() {
+		t.Fatalf("unexpected verified backup summary: %+v", summary)
+	}
+}
+
+func TestEncryptedBackupPreservesOrganizationAutomationAndUpdateSettings(t *testing.T) {
+	bundle := fixture()
+	accountID := bundle.Snapshot.State.Accounts[0].ID
+	group := core.Group{ID: "group-prod", Name: "Production", Color: "indigo", CreatedAt: time.Now().UTC()}
+	bundle.Snapshot.State.Groups = []core.Group{group}
+	bundle.Snapshot.State.Machines = []core.Machine{{ID: accountID + "/m1", ProviderID: "m1", Account: accountID, Name: "api-prod", State: "RUNNING", GroupID: group.ID, Tags: []string{"critical", "api"}, Favorite: true}}
+	bundle.Snapshot.State.SavedViews = []core.SavedView{{ID: "view-critical", Name: "Critical", AccountID: accountID, GroupID: group.ID, Tag: "critical", FavoritesOnly: true, StateFilter: "RUNNING"}}
+	bundle.Snapshot.State.AutomationPaused = true
+	bundle.Snapshot.State.Notifications = core.DefaultNotificationRules()
+	bundle.Snapshot.State.Notifications.QuietHoursEnabled = true
+	bundle.Snapshot.State.UpdateManifestURL = "https://updates.example.test/stable.json"
+	path := filepath.Join(t.TempDir(), "complete.ibccbackup")
+	if err := WriteFile(path, bundle, "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(path, "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := got.Snapshot.State
+	if len(s.Groups) != 1 || len(s.SavedViews) != 1 || len(s.Machines) != 1 || !s.Machines[0].Favorite || !s.AutomationPaused || !s.Notifications.QuietHoursEnabled || s.UpdateManifestURL != "https://updates.example.test/stable.json" {
+		t.Fatalf("migration backup lost product settings: %+v", s)
+	}
+}

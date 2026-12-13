@@ -6,7 +6,9 @@ import (
 	"instabox.local/controlcenter/internal/core"
 	"instabox.local/controlcenter/internal/portable"
 	"instabox.local/controlcenter/internal/sshconfig"
+	"instabox.local/controlcenter/internal/sshdiag"
 	"instabox.local/controlcenter/internal/startup"
+	"instabox.local/controlcenter/internal/update"
 	"instabox.local/controlcenter/internal/winstore"
 	"math"
 	"os"
@@ -83,6 +85,11 @@ type hit struct {
 	r rect
 	f func()
 }
+type focusTarget struct {
+	label  string
+	focus  string
+	action func()
+}
 type notifyIconData struct {
 	CbSize           uint32
 	HWnd             uintptr
@@ -103,6 +110,11 @@ type notifyIconData struct {
 type iconInfo struct {
 	FIcon, XHotspot, YHotspot uint32
 	HbmMask, HbmColor         uintptr
+}
+type highContrastInfo struct {
+	Size          uint32
+	Flags         uint32
+	DefaultScheme *uint16
 }
 type openFileName struct {
 	StructSize                 uint32
@@ -125,40 +137,52 @@ type openFileName struct {
 	FlagsEx                    uint32
 }
 type UI struct {
-	e                                                           *core.Engine
-	dir                                                         string
-	hwnd                                                        uintptr
-	page, filter, query, selected, name, key, focus, notice     string
-	backupPassphrase, backupPassphraseConfirm                   string
-	sshAlias, sshQuery, sshConfigPath                           string
-	scheduleTime, scheduleZone, scheduleDays                    string
-	metricsRaw, metricsError, metricsMachine                    string
-	usageRaw, usageError, usageAccount                          string
-	usageBusy                                                   bool
-	metricsBusy                                                 bool
-	metricsSince                                                time.Duration
-	selectedAccount                                             string
-	replaceKey                                                  bool
-	live, connecting, liveActionsEnabled                        bool
-	selectedIDs                                                 map[string]bool
-	sortByRuntime                                               bool
-	trayAdded, exitRequested, startHidden, notificationsEnabled bool
-	startAtLogin, startMinimizedAtLogin                         bool
-	lastOpStates                                                map[string]string
-	scroll                                                      int
-	hits                                                        []hit
-	palette                                                     pal
-	fonts                                                       map[string]uintptr
-	uiMsg                                                       chan string
-	dc                                                          uintptr
-	appIcon                                                     uintptr
-	cooldownSSHBusy                                             map[string]bool
-	sshBusy                                                     bool
-	w, h                                                        int // logical 96-DPI units
-	dpi                                                         uint32
-	scale, userScale                                            float64
-	confirm                                                     string
-	confirmFn                                                   func()
+	e                                                                                     *core.Engine
+	dir                                                                                   string
+	hwnd                                                                                  uintptr
+	page, filter, query, selected, name, key, focus, notice                               string
+	newGroupName, organizationTags, savedViewName                                         string
+	selectedGroup, activeSavedView, updateManifestURL, updateStatus                       string
+	viewTag                                                                               string
+	viewFavoritesOnly, viewCooldownOnly, viewStaleOnly, viewPendingOnly, viewSSHReadyOnly bool
+	quietStart, quietEnd, quietZone, cooldownWarningMinutes                               string
+	backupPassphrase, backupPassphraseConfirm                                             string
+	sshAlias, sshQuery, sshConfigPath                                                     string
+	scheduleTime, scheduleZone, scheduleDays                                              string
+	metricsRaw, metricsError, metricsMachine                                              string
+	usageRaw, usageError, usageAccount                                                    string
+	usageBusy                                                                             bool
+	metricsBusy                                                                           bool
+	metricsSince                                                                          time.Duration
+	selectedAccount                                                                       string
+	replaceKey                                                                            bool
+	live, connecting, liveActionsEnabled                                                  bool
+	selectedIDs                                                                           map[string]bool
+	sortByRuntime                                                                         bool
+	trayAdded, exitRequested, startHidden, notificationsEnabled                           bool
+	startAtLogin, startMinimizedAtLogin                                                   bool
+	lastOpStates                                                                          map[string]string
+	scroll                                                                                int
+	hits                                                                                  []hit
+	palette                                                                               pal
+	fonts                                                                                 map[string]uintptr
+	uiMsg                                                                                 chan string
+	sshDiagnosticReport                                                                   *sshdiag.Report
+	sshDiagnosticBusy, updateBusy                                                         bool
+	updateResult                                                                          *update.Result
+	lastAccountHealth                                                                     map[string]string
+	focusables                                                                            []focusTarget
+	keyboardFocus, navScroll                                                              int
+	highContrast                                                                          bool
+	dc                                                                                    uintptr
+	appIcon                                                                               uintptr
+	cooldownSSHBusy                                                                       map[string]bool
+	sshBusy                                                                               bool
+	w, h                                                                                  int // logical 96-DPI units
+	dpi                                                                                   uint32
+	scale, userScale                                                                      float64
+	confirm                                                                               string
+	confirmFn                                                                             func()
 }
 
 var ui *UI
@@ -167,11 +191,22 @@ func rgb(v uint32) uintptr { return uintptr((v&255)<<16 | v&0xff00 | (v>>16)&255
 
 type pal struct{ bg, side, panel, edge, fg, muted, accent, green, amber, red, selected uint32 }
 
-func palette(light bool) pal {
+func palette(light, highContrast bool) pal {
+	if highContrast {
+		return pal{0x000000, 0x000000, 0x000000, 0xFFFFFF, 0xFFFFFF, 0xE0E0E0, 0x00FFFF, 0x00FF00, 0xFFFF00, 0xFF6060, 0x333333}
+	}
 	if light {
 		return pal{0xF3F5FA, 0xFFFFFF, 0xFFFFFF, 0xDCE2EB, 0x18243A, 0x53647C, 0x4F5BCE, 0x087E65, 0x9A5900, 0xB52F42, 0xE5E9FF}
 	}
 	return pal{0x101520, 0x151D2B, 0x1B2434, 0x303D52, 0xEDF2FA, 0x9CAAC0, 0x9AA7FF, 0x4BD5AD, 0xF2BC66, 0xF68B99, 0x303B5C}
+}
+
+func readHighContrast() bool {
+	info := highContrastInfo{Size: uint32(unsafe.Sizeof(highContrastInfo{}))}
+	if call(u, "SystemParametersInfoW", 0x0042, uintptr(info.Size), P(unsafe.Pointer(&info)), 0) == 0 {
+		return false
+	}
+	return info.Flags&0x00000001 != 0
 }
 func main() {
 	runtime.LockOSThread()
@@ -187,6 +222,7 @@ func main() {
 		return
 	}
 	defer e.Close()
+	e.SetLiveWritesEnabled(false)
 	liveActions, startHidden := false, false
 	for _, arg := range os.Args[1:] {
 		if arg == "--enable-live-actions" {
@@ -196,7 +232,10 @@ func main() {
 			startHidden = true
 		}
 	}
-	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute}
+	if liveActions {
+		e.SetLiveWritesEnabled(true)
+	}
+	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, lastAccountHealth: map[string]string{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute, highContrast: readHighContrast()}
 	ui.loadUIScale()
 	ui.loadNotificationSetting()
 	ui.loadStartupSetting()
@@ -213,6 +252,25 @@ func chooseSQLiteFile(owner uintptr, initialDir string) string {
 	filter := utf16.Encode([]rune("SQLite backup (*.sqlite3;*.db)\x00*.sqlite3;*.db\x00All files\x00*.*\x00\x00"))
 	file := make([]uint16, 32768)
 	title, _ := syscall.UTF16PtrFromString("Select InstaBox Control Center backup")
+	initial, _ := syscall.UTF16PtrFromString(initialDir)
+	of := openFileName{StructSize: uint32(unsafe.Sizeof(openFileName{})), Owner: owner, Filter: &filter[0], FilterIndex: 1, File: &file[0], MaxFile: uint32(len(file)), InitialDir: initial, Title: title, Flags: 0x1000 | 0x800 | 0x8}
+	proc := syscall.NewLazyDLL("comdlg32.dll").NewProc("GetOpenFileNameW")
+	ok, _, _ := proc.Call(uintptr(unsafe.Pointer(&of)))
+	runtime.KeepAlive(filter)
+	runtime.KeepAlive(file)
+	runtime.KeepAlive(title)
+	runtime.KeepAlive(initial)
+	runtime.KeepAlive(of)
+	if ok == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(file)
+}
+
+func chooseExecutableFile(owner uintptr, initialDir string) string {
+	filter := utf16.Encode([]rune("Windows executable (*.exe)\x00*.exe\x00All files\x00*.*\x00\x00"))
+	file := make([]uint16, 32768)
+	title, _ := syscall.UTF16PtrFromString("Select downloaded InstaBox Control Center executable")
 	initial, _ := syscall.UTF16PtrFromString(initialDir)
 	of := openFileName{StructSize: uint32(unsafe.Sizeof(openFileName{})), Owner: owner, Filter: &filter[0], FilterIndex: 1, File: &file[0], MaxFile: uint32(len(file)), InitialDir: initial, Title: title, Flags: 0x1000 | 0x800 | 0x8}
 	proc := syscall.NewLazyDLL("comdlg32.dll").NewProc("GetOpenFileNameW")
@@ -404,6 +462,11 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 	case 0x0005: // WM_SIZE
 		invalidate(h)
 		return 0
+	case 0x001A: // WM_SETTINGCHANGE: high-contrast and accessibility preferences
+		a.highContrast = readHighContrast()
+		a.clearFonts()
+		invalidate(h)
+		return 0
 	case 0x000F:
 		var ps paint
 		dc := call(u, "BeginPaint", h, P(unsafe.Pointer(&ps)))
@@ -452,10 +515,62 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 		invalidate(h)
 		return 0
 	case 0x0100:
-		if w == 86 && a.focus != "" && call(u, "GetKeyState", 17)&0x8000 != 0 {
-			a.paste(h)
+		switch w {
+		case 9: // Tab / Shift+Tab keyboard navigation
+			if len(a.focusables) > 0 {
+				step := 1
+				if call(u, "GetKeyState", 16)&0x8000 != 0 {
+					step = -1
+				}
+				a.keyboardFocus = (a.keyboardFocus + step + len(a.focusables)) % len(a.focusables)
+			}
 			invalidate(h)
 			return 0
+		case 13: // Enter activates the focused control
+			if a.keyboardFocus >= 0 && a.keyboardFocus < len(a.focusables) {
+				target := a.focusables[a.keyboardFocus]
+				if target.focus != "" {
+					a.focus = target.focus
+				} else if target.action != nil {
+					a.focus = ""
+					target.action()
+				}
+				invalidate(h)
+				return 0
+			}
+		case 27: // Escape leaves text entry / modal focus
+			a.focus = ""
+			invalidate(h)
+			return 0
+		case 0x74: // F5 sync enabled accounts
+			state, _ := a.e.Snapshot()
+			started := 0
+			for _, account := range state.Accounts {
+				if account.Enabled {
+					if err := a.e.RefreshAccount(account.ID); err == nil {
+						started++
+					}
+				}
+			}
+			a.notice = fmt.Sprintf("Sync requested for %d enabled workspace(s).", started)
+			invalidate(h)
+			return 0
+		case 70: // Ctrl+F focuses search
+			if call(u, "GetKeyState", 17)&0x8000 != 0 {
+				if a.page != "VPS management" && a.page != "Activity history" {
+					a.page = "VPS management"
+					a.scroll = 0
+				}
+				a.focus = "search"
+				invalidate(h)
+				return 0
+			}
+		case 86: // Ctrl+V
+			if a.focus != "" && call(u, "GetKeyState", 17)&0x8000 != 0 {
+				a.paste(h)
+				invalidate(h)
+				return 0
+			}
 		}
 	case 0x0102:
 		if a.focus != "" {
@@ -470,6 +585,34 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 				parts := strings.SplitN(msg, "|", 4)
 				if len(parts) == 4 {
 					a.notice = fmt.Sprintf("Migration complete: %s SSH aliases refreshed, %s failed. %s", parts[1], parts[2], parts[3])
+				}
+			} else if strings.HasPrefix(msg, "SSH_DIAG|") {
+				a.sshDiagnosticBusy = false
+				var report sshdiag.Report
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(msg, "SSH_DIAG|")), &report); err != nil {
+					a.notice = "Could not read SSH diagnostic result: " + err.Error()
+				} else {
+					a.sshDiagnosticReport = &report
+					a.notice = fmt.Sprintf("SSH diagnostics completed: %d checks.", len(report.Checks))
+				}
+			} else if strings.HasPrefix(msg, "UPDATE_CHECK|") {
+				a.updateBusy = false
+				var payload struct {
+					Result update.Result `json:"result"`
+					Error  string        `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(msg, "UPDATE_CHECK|")), &payload); err != nil {
+					a.updateStatus = "Could not parse update response: " + err.Error()
+				} else if payload.Error != "" {
+					a.updateStatus = payload.Error
+					a.updateResult = nil
+				} else {
+					a.updateResult = &payload.Result
+					if payload.Result.Newer {
+						a.updateStatus = "Signed update available: v" + payload.Result.Manifest.Version
+					} else {
+						a.updateStatus = "This application is up to date. Latest signed version: v" + payload.Result.Manifest.Version
+					}
 				}
 			} else if strings.HasPrefix(msg, "METRICS|") {
 				parts := strings.SplitN(msg, "|", 4)
@@ -532,7 +675,30 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 			old, seen := a.lastOpStates[op.ID]
 			a.lastOpStates[op.ID] = op.State
 			if seen && old != op.State && (op.State == "SUCCEEDED" || op.State == "FAILED" || op.State == "RECONCILIATION_REQUIRED" || op.State == "TIMED_OUT") {
-				a.notify("VPS "+op.Action+" · "+op.State, op.ProviderMachineID+" · "+op.Error)
+				kind := "operation_success"
+				if op.State != "SUCCEEDED" {
+					kind = "operation_failure"
+				}
+				a.notifyEvent(kind, "VPS "+op.Action+" · "+op.State, op.ProviderMachineID+" · "+op.Error)
+			}
+		}
+		for _, account := range state.Accounts {
+			old, seen := a.lastAccountHealth[account.ID]
+			a.lastAccountHealth[account.ID] = account.Health
+			degraded := !account.Enabled || account.RateLimitedUntil.After(time.Now()) || account.LastSync.IsZero() || strings.Contains(strings.ToLower(account.Health), "failed") || strings.Contains(strings.ToLower(account.Health), "unavailable") || strings.Contains(strings.ToLower(account.Health), "reconnect")
+			if seen && old != account.Health && degraded {
+				a.notifyEvent("account_degraded", "InstaBox workspace needs attention", account.Name+" · "+account.Health)
+			}
+		}
+		for _, machine := range state.Machines {
+			if machine.Demo || machine.SSHCertificateExpiresAt.IsZero() || machine.SSHCertificateExpiresAt.Before(time.Now()) || machine.SSHCertificateExpiresAt.After(time.Now().Add(24*time.Hour)) {
+				continue
+			}
+			if !machine.SSHCertificateExpiryNotifiedAt.IsZero() && time.Since(machine.SSHCertificateExpiryNotifiedAt) < 24*time.Hour {
+				continue
+			}
+			if a.notifyEvent("certificate_expiry", "SSH certificate expiring", machine.Name+" · expires "+machine.SSHCertificateExpiresAt.Local().Format("2006-01-02 15:04 MST")) {
+				_ = a.e.MarkCertificateExpiryNotified(machine.ID, time.Now().UTC())
 			}
 		}
 		invalidate(h)
@@ -593,6 +759,24 @@ func (a *UI) char(c uint16) {
 		p = &a.scheduleZone
 	case "scheduleDays":
 		p = &a.scheduleDays
+	case "newGroupName":
+		p = &a.newGroupName
+	case "organizationTags":
+		p = &a.organizationTags
+	case "savedViewName":
+		p = &a.savedViewName
+	case "viewTag":
+		p = &a.viewTag
+	case "updateManifestURL":
+		p = &a.updateManifestURL
+	case "quietStart":
+		p = &a.quietStart
+	case "quietEnd":
+		p = &a.quietEnd
+	case "quietZone":
+		p = &a.quietZone
+	case "cooldownWarningMinutes":
+		p = &a.cooldownWarningMinutes
 	default:
 		return
 	}
@@ -813,17 +997,38 @@ func (a *UI) click(x, y, w, h int, f func()) {
 	a.hits = append(a.hits, hit{rect{int32(x0), int32(y0), int32(x1), int32(y1)}, f})
 }
 func (a *UI) button(x, y, w, h int, s string, primary bool, f func()) {
+	if y < 0 || y+h > a.h {
+		return
+	}
 	c, edge, fg := a.palette.panel, a.palette.edge, a.palette.fg
 	if primary {
 		c, edge, fg = a.palette.selected, a.palette.accent, a.palette.accent
 	}
+	idx := len(a.focusables)
+	if idx == a.keyboardFocus {
+		edge = a.palette.accent
+	}
 	a.roundBox(x, y, w, h, 8, c, edge)
 	a.text(x+12, y, w-24, h, 13, true, fg, s)
-	a.click(x, y, w, h, f)
+	a.focusables = append(a.focusables, focusTarget{label: s, action: f})
+	a.click(x, y, w, h, func() {
+		a.focus = ""
+		if f != nil {
+			f()
+		}
+	})
 }
 func (a *UI) input(x, y, w int, label, value, focus string) {
+	if y+62 < 0 || y+62 > a.h {
+		return
+	}
 	a.text(x, y, w, 24, 12, true, a.palette.muted, label)
-	a.roundBox(x, y+26, w, 36, 7, a.palette.panel, a.palette.edge)
+	idx := len(a.focusables)
+	border := a.palette.edge
+	if idx == a.keyboardFocus || a.focus == focus {
+		border = a.palette.accent
+	}
+	a.roundBox(x, y+26, w, 36, 7, a.palette.panel, border)
 	v := value
 	if focus == "key" || focus == "backupPassphrase" || focus == "backupPassphraseConfirm" {
 		v = strings.Repeat("•", len([]rune(value)))
@@ -832,6 +1037,7 @@ func (a *UI) input(x, y, w int, label, value, focus string) {
 		v += "|"
 	}
 	a.text(x+10, y+26, w-20, 36, 15, false, a.palette.fg, v)
+	a.focusables = append(a.focusables, focusTarget{label: label, focus: focus})
 	a.click(x, y+26, w, 36, func() { a.focus = focus })
 }
 func displayMachineStatus(m core.Machine) string {
@@ -881,41 +1087,70 @@ func (a *UI) ask(s string, f func()) {
 }
 func (a *UI) render() {
 	s, err := a.e.Snapshot()
-	a.palette = palette(s.Light)
+	a.palette = palette(s.Light, a.highContrast)
 	p := a.palette
 	a.hits = nil
+	a.focusables = nil
 	a.box(0, 0, a.w, a.h, p.bg)
-	a.box(0, 0, 208, a.h, p.side)
-	a.box(207, 0, 1, a.h, p.edge)
+	sidebarW := 208
+	if a.w < 900 {
+		sidebarW = 68
+	}
+	a.box(0, 0, sidebarW, a.h, p.side)
+	a.box(sidebarW-1, 0, 1, a.h, p.edge)
 	a.glyph(20, 19, 27, 0xE753, p.accent)
-	a.text(55, 18, 140, 32, 22, true, p.fg, "INSTABOX")
-	a.text(56, 48, 140, 20, 10, true, p.muted, "CONTROL CENTER")
-	a.text(22, 87, 170, 22, 10, true, p.muted, "WORKSPACE")
+	if sidebarW > 100 {
+		a.text(55, 18, 140, 32, 22, true, p.fg, "INSTABOX")
+		a.text(56, 48, 140, 20, 10, true, p.muted, "CONTROL CENTER")
+		a.text(22, 87, 170, 22, 10, true, p.muted, "WORKSPACE")
+	}
 	type navItem struct {
 		name  string
 		glyph rune
 	}
-	pages := []navItem{{"Overview", 0xE80F}, {"VPS management", 0xE964}, {"SSH aliases", 0xE756}, {"VPS details", 0xE8A5}, {"Accounts", 0xE77B}, {"Scheduled tasks", 0xE787}, {"Operation queue", 0xE823}, {"Activity history", 0xE81C}, {"Runtime reports", 0xE9D2}, {"Runtime & cooldown", 0xE787}, {"VPS metrics", 0xE9D2}, {"Workspace usage", 0xE9D2}, {"Settings", 0xE713}}
+	pages := []navItem{{"Overview", 0xE80F}, {"Fleet health", 0xE9D9}, {"VPS management", 0xE964}, {"VPS organization", 0xE8D2}, {"SSH aliases", 0xE756}, {"SSH diagnostics", 0xE8A5}, {"VPS details", 0xE8A5}, {"Accounts", 0xE77B}, {"Scheduled tasks", 0xE787}, {"Operation queue", 0xE823}, {"Activity history", 0xE81C}, {"Runtime reports", 0xE9D2}, {"Runtime & cooldown", 0xE787}, {"VPS metrics", 0xE9D2}, {"Workspace usage", 0xE9D2}, {"Diagnostics & updates", 0xE946}, {"Settings", 0xE713}}
+	rowH, navGap, navStart := 32, 34, 100
+	if a.h < 700 {
+		rowH, navGap, navStart = 24, 25, 72
+	}
 	for i, item := range pages {
 		v := item.name
-		y := 112 + i*39
+		y := navStart + i*navGap
+		if y+rowH > a.h-56 {
+			continue
+		}
 		if a.page == v {
-			a.roundBox(8, y, 192, 35, 8, p.selected, p.selected)
-			a.box(8, y+7, 3, 21, p.accent)
+			a.roundBox(8, y, sidebarW-16, rowH-2, 7, p.selected, p.selected)
+			a.box(8, y+5, 3, rowH-12, p.accent)
 		}
 		iconColor := p.muted
 		if a.page == v {
 			iconColor = p.accent
 		}
-		a.glyph(21, y+8, 17, item.glyph, iconColor)
-		a.text(49, y, 145, 35, 13, a.page == v, p.fg, v)
-		a.click(8, y, 192, 35, func() { a.page = v; a.scroll = 0; a.focus = "" })
+		a.glyph(21, y+6, 17, item.glyph, iconColor)
+		if sidebarW > 100 {
+			a.text(49, y, 145, rowH-2, 12, a.page == v, p.fg, v)
+		}
+		idx := len(a.focusables)
+		if idx == a.keyboardFocus {
+			focusFill := p.side
+			if a.page == v {
+				focusFill = p.selected
+			}
+			a.roundBox(8, y, sidebarW-16, rowH-2, 7, focusFill, p.accent)
+		}
+		a.focusables = append(a.focusables, focusTarget{label: v, action: func() { a.page = v; a.scroll = 0; a.focus = "" }})
+		a.click(8, y, sidebarW-16, rowH-2, func() { a.page = v; a.scroll = 0; a.focus = "" })
 	}
-	a.text(22, a.h-67, 170, 24, 12, true, p.green, "● Native Windows UI")
-	a.text(22, a.h-40, 170, 20, 11, false, p.muted, core.Version)
-	x := 232
+	if sidebarW > 100 {
+		a.text(22, a.h-67, 170, 24, 12, true, p.green, "● Native Windows UI")
+		a.text(22, a.h-40, 170, 20, 11, false, p.muted, core.Version)
+	} else {
+		a.text(18, a.h-38, 40, 22, 10, true, p.muted, "1.0")
+	}
+	x := sidebarW + 24
 	ww := a.w - x - 24
-	a.box(208, 0, a.w-208, 55, p.side)
+	a.box(sidebarW, 0, a.w-sidebarW, 55, p.side)
 	a.text(x, 0, max(120, ww-450), 55, 13, true, p.muted, "Infrastructure / "+a.page)
 	a.text(a.w-445, 0, 245, 55, 12, true, p.green, "LIVE INVENTORY ONLY")
 	liveLabel := "Enable live writes"
@@ -924,9 +1159,14 @@ func (a *UI) render() {
 	}
 	a.button(a.w-171, 11, 147, 33, liveLabel, a.liveActionsEnabled, func() {
 		if !a.liveActionsEnabled {
-			a.ask("Enable REAL pause/resume commands? This can change running cloud machines and may affect your costs. Continue only if you understand the consequences.", func() { a.liveActionsEnabled = true; a.notice = "Live lifecycle controls enabled for this session." })
+			a.ask("Enable REAL pause/resume commands? This can change running cloud machines and may affect your costs. Continue only if you understand the consequences.", func() {
+				a.liveActionsEnabled = true
+				a.e.SetLiveWritesEnabled(true)
+				a.notice = "Live lifecycle controls enabled for this session."
+			})
 		} else {
 			a.liveActionsEnabled = false
+			a.e.SetLiveWritesEnabled(false)
 			a.notice = "Live lifecycle controls disabled."
 		}
 	})
@@ -937,13 +1177,21 @@ func (a *UI) render() {
 		scopeText = "Live InstaBox inventory · Lifecycle controls enabled"
 	}
 	a.text(x, 117, ww, 24, 13, false, p.muted, scopeText+" · Runtime is application-tracked, not provider billing")
-	if ww < 500 {
-		a.text(x, 150, ww, 40, 15, false, p.amber, "Enlarge the window for the dashboard.")
+	if ww < 430 {
+		a.text(x, 150, ww, 60, 15, false, p.amber, "Enlarge the window or reduce application scaling to use this page.")
 		return
 	}
 	switch a.page {
 	case "Overview":
 		a.overview(s, x, 155, ww)
+	case "Fleet health":
+		a.fleetHealth(s, x, 155, ww)
+	case "VPS organization":
+		a.organization(s, x, 155, ww)
+	case "SSH diagnostics":
+		a.sshDiagnostics(s, x, 155, ww)
+	case "Diagnostics & updates":
+		a.diagnosticsAndUpdates(s, x, 155, ww)
 	case "VPS management":
 		a.machines(s, x, 155, ww)
 	case "SSH aliases":
@@ -969,7 +1217,12 @@ func (a *UI) render() {
 	case "Settings":
 		a.settings(s, x, 155, ww)
 	}
-	a.box(208, a.h-34, a.w-208, 34, p.side)
+	if len(a.focusables) == 0 {
+		a.keyboardFocus = 0
+	} else if a.keyboardFocus >= len(a.focusables) {
+		a.keyboardFocus = len(a.focusables) - 1
+	}
+	a.box(sidebarW, a.h-34, a.w-sidebarW, 34, p.side)
 	status := a.notice
 	if err != "" {
 		status = err
@@ -989,6 +1242,14 @@ func pageGlyph(page string) rune {
 	switch page {
 	case "Overview":
 		return 0xE80F
+	case "Fleet health":
+		return 0xE9D9
+	case "VPS organization":
+		return 0xE8D2
+	case "SSH diagnostics":
+		return 0xE8A5
+	case "Diagnostics & updates":
+		return 0xE946
 	case "VPS management":
 		return 0xE964
 	case "SSH aliases":
@@ -1116,10 +1377,26 @@ func (a *UI) machines(s core.State, x, y, w int) {
 	for i, v := range states {
 		v := v
 		bw := (w/2 - 8) / 4
-		a.button(x+w/2+i*bw, y+26, bw-3, 36, v, a.filter == v, func() { a.filter = v; a.scroll = 0 })
+		a.button(x+w/2+i*bw, y+26, bw-3, 36, v, a.filter == v, func() { a.filter = v; a.activeSavedView = ""; a.scroll = 0 })
 	}
 	y += 77
-	ms := core.Filter(s, a.query, a.filter, true)
+	var ms []core.Machine
+	if a.activeSavedView != "" {
+		for _, view := range s.SavedViews {
+			if view.ID == a.activeSavedView {
+				if strings.TrimSpace(a.query) != "" {
+					view.Query = a.query
+				}
+				ms = core.FilterSavedView(s, view, time.Now().UTC())
+				break
+			}
+		}
+		if a.activeSavedView != "" {
+			a.button(x+w-132, y-36, 132, 28, "Clear saved view", false, func() { a.activeSavedView = ""; a.query = ""; a.filter = "ALL" })
+		}
+	} else {
+		ms = core.Filter(s, a.query, a.filter, true)
+	}
 	if len(ms) == 0 {
 		a.panel(x, y+4, w, 126)
 		title := "No real VPS inventory found"
@@ -1213,7 +1490,17 @@ func (a *UI) machines(s core.State, x, y, w int) {
 				act = "Resume"
 			}
 			a.button(bx, y+101, 145, 30, "Schedule in 1 min", false, func() {
-				a.ask(act+" "+m.Name+" in one minute?", func() { a.result(a.e.Schedule(m.ID, act, time.Now().Add(time.Minute)), "One-time schedule created") })
+				at := time.Now().Add(time.Minute)
+				preview, err := a.e.PreviewOneTimeSchedule(m.ID, act, at, time.Now())
+				if err != nil {
+					a.notice = err.Error()
+					return
+				}
+				if !preview.Eligible {
+					a.notice = "Schedule preview blocked: " + strings.Join(preview.Reasons, " · ")
+					return
+				}
+				a.ask("Preview: "+act+" "+m.Name+" at "+at.Local().Format("15:04:05 MST")+". Continue?", func() { a.result(a.e.Schedule(m.ID, act, at), "One-time schedule created") })
 			})
 		} else if !m.Demo && !a.liveActionsEnabled {
 			a.text(bx, y+101, 300, 30, 12, false, p.amber, "Enable live writes above to control this VPS.")
@@ -1242,7 +1529,17 @@ func (a *UI) machines(s core.State, x, y, w int) {
 			a.text(x+10, y+10, 16, 19, 13, true, p.bg, "✓")
 		}
 		a.text(x+34, y+1, w/3-40, 22, 14, true, p.fg, m.Name)
-		a.text(x+34, y+23, w/3-40, 19, 11, false, p.muted, core.AccountName(s, m.Account))
+		meta := core.AccountName(s, m.Account)
+		for _, group := range s.Groups {
+			if group.ID == m.GroupID {
+				meta += " · " + group.Name
+				break
+			}
+		}
+		if len(m.Tags) > 0 {
+			meta += " · " + strings.Join(m.Tags, ",")
+		}
+		a.text(x+34, y+23, w/3-40, 19, 10, false, p.muted, meta)
 		status := displayMachineStatus(m)
 		a.text(x+w/3, y, w/4-8, 24, 12, true, a.color(m), status)
 		a.text(x+w/3, y+22, w/4-8, 20, 10, false, p.muted, core.Confidence(m))
@@ -1255,7 +1552,12 @@ func (a *UI) machines(s core.State, x, y, w int) {
 				a.selectedIDs[m.ID] = true
 			}
 		})
-		a.click(x+31, y+2, w-35, 40, func() { a.selected = m.ID; a.focus = "" })
+		a.click(x+31, y+2, w-35, 40, func() {
+			a.selected = m.ID
+			a.selectedGroup = m.GroupID
+			a.organizationTags = strings.Join(m.Tags, ", ")
+			a.focus = ""
+		})
 		y += 46
 	}
 }
@@ -1623,6 +1925,11 @@ func (a *UI) workspaceUsage(s core.State, x, y, w int) {
 }
 
 func (a *UI) processCooldownReady() {
+	for _, m := range a.e.PendingCooldownWarnings() {
+		if a.notifyEvent("cooldown_warning", "InstaBox cooldown ending soon", m.Name+" · "+core.CooldownRemaining(time.Until(m.CooldownUntil))+" remaining.") {
+			_ = a.e.MarkCooldownWarningDelivered(m.ID)
+		}
+	}
 	for _, m := range a.e.PendingCooldownNotifications() {
 		title := "InstaBox cooldown complete"
 		message := "Provider cooldown ended. Normal connection attempts may now be retried."
@@ -1631,8 +1938,13 @@ func (a *UI) processCooldownReady() {
 			message = "Provider cooldown active · " + core.CooldownRemaining(time.Until(m.CooldownUntil)) + " remaining."
 		}
 		a.notice = m.Name + ": " + message
-		a.notify(title, m.Name+" · "+message)
-		_ = a.e.MarkCooldownNotificationDelivered(m.ID)
+		kind := "cooldown_end"
+		if m.CooldownUntil.After(time.Now().UTC()) {
+			kind = "cooldown_start"
+		}
+		if a.notifyEvent(kind, title, m.Name+" · "+message) {
+			_ = a.e.MarkCooldownNotificationDelivered(m.ID)
+		}
 	}
 	for _, m := range a.e.PendingSSHReconnects() {
 		if a.cooldownSSHBusy[m.ID] {
@@ -1644,14 +1956,14 @@ func (a *UI) processCooldownReady() {
 			var launchErr error
 			if strings.TrimSpace(alias) == "" {
 				launchErr = fmt.Errorf("SSH alias is no longer configured")
-			} else if _, err := exec.LookPath("ssh"); err != nil {
-				launchErr = fmt.Errorf("Windows OpenSSH Client is not installed")
+			} else if sshPath, err := sshdiag.FindOpenSSH("ssh"); err != nil {
+				launchErr = fmt.Errorf("Windows OpenSSH Client is not installed: %w", err)
 			} else {
 				// Refresh the account-scoped short-lived certificate first, then
 				// make exactly one SSH connection attempt. No resume API call is sent.
 				launchErr = a.e.RefreshSSHCertificate(mid)
 				if launchErr == nil {
-					launchErr = exec.Command("cmd.exe", "/c", "start", "", "ssh", alias).Start()
+					launchErr = exec.Command("cmd.exe", "/c", "start", "", sshPath, alias).Start()
 				}
 			}
 			success := launchErr == nil
@@ -1730,11 +2042,12 @@ func (a *UI) cooldownManager(s core.State, x, y, w int) {
 		} else if m.SSHAlias != "" && !active {
 			if !m.CooldownUntil.IsZero() {
 				a.button(x+w-170, y+78, 156, 29, "Open SSH terminal", false, func() {
-					if _, err := exec.LookPath("ssh"); err != nil {
+					sshPath, err := sshdiag.FindOpenSSH("ssh")
+					if err != nil {
 						a.notice = "Windows OpenSSH Client is not installed"
 						return
 					}
-					if err := exec.Command("cmd.exe", "/c", "start", "", "ssh", m.SSHAlias).Start(); err != nil {
+					if err := exec.Command("cmd.exe", "/c", "start", "", sshPath, m.SSHAlias).Start(); err != nil {
 						a.notice = err.Error()
 					} else {
 						a.notice = "Opened ssh " + m.SSHAlias
@@ -1845,6 +2158,22 @@ func (a *UI) tasks(s core.State, x, y, w int) {
 	p := a.palette
 	a.text(x, y, w, 28, 13, false, p.muted, "One-time, daily and weekly pause/resume schedules. Missed runs are skipped; live actions use the verified provider operation queue.")
 	y += 35
+	pauseLabel := "Global automation: ACTIVE"
+	if s.AutomationPaused {
+		pauseLabel = "Global automation: PAUSED"
+	}
+	a.button(x, y, 220, 34, pauseLabel, s.AutomationPaused, func() {
+		next := !s.AutomationPaused
+		if err := a.e.SetAutomationPaused(next); err != nil {
+			a.notice = err.Error()
+		} else if next {
+			a.notice = "All scheduled automation paused. Existing VPS states are unchanged."
+		} else {
+			a.notice = "Automation resumed. Overdue schedules will be revalidated and missed runs skipped."
+		}
+	})
+	a.text(x+232, y, w-232, 34, 11, false, p.muted, "Live writes remain session-scoped and OFF after restart. Pausing automation does not pause running VPSs.")
+	y += 44
 	if m, ok := core.Find(s, a.selected); ok && m.Demo == !a.live && !m.Uncertain {
 		panelH := 172
 		compact := w < 900
@@ -1864,21 +2193,48 @@ func (a *UI) tasks(s core.State, x, y, w int) {
 		}
 		schedule := func(action, recurrence string, days []time.Weekday) {
 			title := recurrence + " " + strings.ToLower(action)
-			prompt := "Create a " + recurrence + " " + strings.ToLower(action) + " schedule for " + m.Name + " at " + a.scheduleTime + " (" + a.scheduleZone + ")? Do not use schedules to bypass InstaBox idle suspension or maximum-runtime limits."
+			preview, previewErr := a.e.PreviewSchedule(m.ID, action, recurrence, a.scheduleZone, a.scheduleTime, days, time.Now().UTC())
+			if previewErr != nil {
+				a.notice = "Schedule preview failed: " + previewErr.Error()
+				return
+			}
+			if !preview.Eligible {
+				a.notice = "Schedule blocked by current safety checks: " + strings.Join(preview.Reasons, " · ")
+				return
+			}
+			prompt := fmt.Sprintf("Preview: %s · %s · %s · Next run %s. Create this recurring schedule? Provider runtime and idle limits still apply.", preview.Workspace, preview.MachineName, preview.Action, preview.NextRun.Local().Format("2006-01-02 15:04:05 MST"))
 			if recurrence == "WEEKLY" {
-				prompt = "Create a weekly " + strings.ToLower(action) + " schedule for " + m.Name + " on " + a.scheduleDays + " at " + a.scheduleTime + " (" + a.scheduleZone + ")? Do not use schedules to bypass provider limits."
+				prompt += " · Days: " + a.scheduleDays
 			}
 			a.ask(prompt, func() {
 				a.result(a.e.ScheduleRecurring(m.ID, action, recurrence, a.scheduleZone, a.scheduleTime, days), title+" schedule created")
 			})
 		}
 		a.button(x+14, y+111, 148, 34, "Pause in 1 minute", false, func() {
-			a.ask("Schedule a one-time pause for "+m.Name+" in one minute?", func() { a.result(a.e.Schedule(m.ID, "Pause", time.Now().Add(time.Minute)), "One-time pause scheduled") })
+			at := time.Now().Add(time.Minute)
+			preview, err := a.e.PreviewOneTimeSchedule(m.ID, "Pause", at, time.Now())
+			if err != nil {
+				a.notice = err.Error()
+				return
+			}
+			if !preview.Eligible {
+				a.notice = "Preview blocked: " + strings.Join(preview.Reasons, " · ")
+				return
+			}
+			a.ask("Preview: pause "+m.Name+" at "+at.Local().Format("15:04:05 MST")+". Create this one-time schedule?", func() { a.result(a.e.Schedule(m.ID, "Pause", at), "One-time pause scheduled") })
 		})
 		a.button(x+170, y+111, 148, 34, "Resume in 1 minute", false, func() {
-			a.ask("Schedule a one-time resume for "+m.Name+" in one minute?", func() {
-				a.result(a.e.Schedule(m.ID, "Resume", time.Now().Add(time.Minute)), "One-time resume scheduled")
-			})
+			at := time.Now().Add(time.Minute)
+			preview, err := a.e.PreviewOneTimeSchedule(m.ID, "Resume", at, time.Now())
+			if err != nil {
+				a.notice = err.Error()
+				return
+			}
+			if !preview.Eligible {
+				a.notice = "Preview blocked: " + strings.Join(preview.Reasons, " · ")
+				return
+			}
+			a.ask("Preview: resume "+m.Name+" at "+at.Local().Format("15:04:05 MST")+". Create this one-time schedule?", func() { a.result(a.e.Schedule(m.ID, "Resume", at), "One-time resume scheduled") })
 		})
 		if compact {
 			bw := min(148, (w-44)/3)
@@ -2307,6 +2663,8 @@ func (a *UI) settings(s core.State, x, y, w int) {
 				a.selected = ""
 				a.selectedIDs = map[string]bool{}
 				a.query = ""
+				a.liveActionsEnabled = false
+				a.e.SetLiveWritesEnabled(false)
 			}
 		})
 	})
@@ -2373,9 +2731,90 @@ func (a *UI) settings(s core.State, x, y, w int) {
 	})
 	a.text(x, y+83, w, 34, 12, false, p.muted, "Uses the current Windows user's Startup registry entry; no administrator permission is required. Startup never enables live VPS writes automatically. Keep the EXE at the same path or toggle startup off/on after moving it.")
 	y += 130
+	a.text(x, y, w, 32, 18, true, p.fg, "Notification rules and quiet hours")
+	rules := s.Notifications
+	col := (w - 18) / 2
+	buttons := []struct {
+		label   string
+		enabled bool
+		set     func(*core.NotificationRules)
+	}{
+		{"Cooldown start", rules.CooldownStart, func(r *core.NotificationRules) { r.CooldownStart = !r.CooldownStart }},
+		{"Cooldown warning", rules.CooldownWarning, func(r *core.NotificationRules) { r.CooldownWarning = !r.CooldownWarning }},
+		{"Cooldown end", rules.CooldownEnd, func(r *core.NotificationRules) { r.CooldownEnd = !r.CooldownEnd }},
+		{"Operation success", rules.OperationSuccess, func(r *core.NotificationRules) { r.OperationSuccess = !r.OperationSuccess }},
+		{"Operation failure", rules.OperationFailure, func(r *core.NotificationRules) { r.OperationFailure = !r.OperationFailure }},
+		{"Account degraded", rules.AccountDegraded, func(r *core.NotificationRules) { r.AccountDegraded = !r.AccountDegraded }},
+		{"SSH certificate expiry", rules.CertificateExpiry, func(r *core.NotificationRules) { r.CertificateExpiry = !r.CertificateExpiry }},
+		{"Quiet hours", rules.QuietHoursEnabled, func(r *core.NotificationRules) { r.QuietHoursEnabled = !r.QuietHoursEnabled }},
+	}
+	for i, b := range buttons {
+		xx, yy := x+(i%2)*(col+18), y+34+(i/2)*39
+		b := b
+		a.button(xx, yy, col, 32, b.label, b.enabled, func() {
+			next := rules
+			b.set(&next)
+			a.result(a.e.SetNotificationRules(next), "Notification rule saved")
+		})
+	}
+	y += 34 + ((len(buttons)+1)/2)*39 + 12
+	if a.quietStart == "" {
+		a.quietStart = rules.QuietStart
+	}
+	if a.quietEnd == "" {
+		a.quietEnd = rules.QuietEnd
+	}
+	if a.quietZone == "" {
+		a.quietZone = rules.TimeZone
+	}
+	if a.cooldownWarningMinutes == "" {
+		a.cooldownWarningMinutes = strconv.Itoa(rules.WarningMinutes)
+	}
+	fieldW := (w - 36) / 4
+	if w < 700 {
+		fieldW = (w - 12) / 2
+		a.input(x, y, fieldW, "QUIET START HH:MM", a.quietStart, "quietStart")
+		a.input(x+fieldW+12, y, fieldW, "QUIET END HH:MM", a.quietEnd, "quietEnd")
+		a.input(x, y+70, fieldW, "IANA TIME ZONE", a.quietZone, "quietZone")
+		a.input(x+fieldW+12, y+70, fieldW, "WARNING MINUTES", a.cooldownWarningMinutes, "cooldownWarningMinutes")
+	} else {
+		a.input(x, y, fieldW, "QUIET START HH:MM", a.quietStart, "quietStart")
+		a.input(x+fieldW+12, y, fieldW, "QUIET END HH:MM", a.quietEnd, "quietEnd")
+		a.input(x+2*(fieldW+12), y, fieldW, "IANA TIME ZONE", a.quietZone, "quietZone")
+		a.input(x+3*(fieldW+12), y, fieldW, "WARNING MINUTES", a.cooldownWarningMinutes, "cooldownWarningMinutes")
+	}
+	buttonY := y + 70
+	if w < 700 {
+		buttonY = y + 140
+	}
+	a.button(x, buttonY, 190, 34, "Save notification timing", false, func() {
+		next := rules
+		next.QuietStart = a.quietStart
+		next.QuietEnd = a.quietEnd
+		next.TimeZone = a.quietZone
+		minutes, err := strconv.Atoi(strings.TrimSpace(a.cooldownWarningMinutes))
+		if err != nil {
+			a.notice = "Warning minutes must be a whole number."
+			return
+		}
+		next.WarningMinutes = minutes
+		a.result(a.e.SetNotificationRules(next), "Notification timing saved")
+	})
+	if w < 700 {
+		y += 182
+	} else {
+		y += 112
+	}
+	a.text(x, y, w, 32, 18, true, p.fg, "Accessibility")
+	hc := "Windows high-contrast mode: OFF"
+	if a.highContrast {
+		hc = "Windows high-contrast mode: ON"
+	}
+	a.text(x, y+34, w, 42, 12, false, p.muted, hc+" · Tab/Shift+Tab moves focus · Enter activates controls · Esc leaves text entry · Ctrl+F focuses search · F5 syncs enabled accounts")
+	y += 76
 	a.text(x, y, w, 32, 18, true, p.fg, "Security and runtime")
 	a.text(x, y+34, w, 60, 12, false, p.muted, "API keys are stored in Windows Credential Manager and are not written to the SQLite database. Live lifecycle writes require explicit session-level enablement and per-operation confirmation. Runtime uses observation-bounded intervals and excludes unresolved monitoring gaps; no authoritative provider run-start timestamp is assumed.")
-	a.text(x, y+108, w, 45, 12, false, p.amber, "Unsigned development preview. Optional Windows service and authenticated Named Pipe IPC are not yet implemented.")
+	a.text(x, y+108, w, 45, 12, false, p.amber, "Signed update manifests are verified with a pinned Ed25519 public key. Optional Windows service and authenticated Named Pipe IPC remain deferred from v1.0.0.")
 }
 
 func (a *UI) sshAliases(s core.State, x, y, w int) {
@@ -2399,20 +2838,14 @@ func (a *UI) sshAliases(s core.State, x, y, w int) {
 		_ = exec.Command("explorer.exe", filepath.Dir(a.sshConfigPath)).Start()
 	})
 	y += 78
-	_, keygenErr := exec.LookPath("ssh-keygen")
-	if keygenErr != nil {
-		keygenFallback := filepath.Join(os.Getenv("WINDIR"), "System32", "OpenSSH", "ssh-keygen.exe")
-		if _, statErr := os.Stat(keygenFallback); statErr == nil {
-			keygenErr = nil
-		}
-	}
+	_, keygenErr := sshdiag.FindOpenSSH("ssh-keygen")
 	if keygenErr != nil {
 		a.roundBox(x, y, w, 48, 8, 0x3A2D1E, 0x76552C)
 		a.glyph(x+12, y+12, 20, 0xE7BA, p.amber)
 		a.text(x+42, y, w-52, 48, 11, false, p.amber, "Windows OpenSSH Client (including ssh-keygen) is required to create the account-specific SSH key pair.")
 		y += 58
 	}
-	if _, err := exec.LookPath("ssh"); err != nil {
+	if _, err := sshdiag.FindOpenSSH("ssh"); err != nil {
 		a.roundBox(x, y, w, 42, 8, 0x3A2D1E, 0x76552C)
 		a.glyph(x+12, y+10, 19, 0xE756, p.amber)
 		a.text(x+42, y, w-52, 42, 11, false, p.amber, "Windows OpenSSH Client not found. Install the optional OpenSSH Client Windows capability to run ssh myvps1.")
@@ -2461,6 +2894,8 @@ func (a *UI) sshAliases(s core.State, x, y, w int) {
 		a.text(x+w-155, rowY, 140, 35, 10, false, a.color(m), displayMachineStatus(m))
 		a.click(x+7, rowY, w-14, 35, func() {
 			a.selected = m.ID
+			a.selectedGroup = m.GroupID
+			a.organizationTags = strings.Join(m.Tags, ", ")
 			if m.SSHAlias != "" {
 				a.sshAlias = m.SSHAlias
 			} else {
@@ -2549,11 +2984,12 @@ func (a *UI) sshAliases(s core.State, x, y, w int) {
 			a.notice = "Generate the SSH alias first."
 			return
 		}
-		if _, err := exec.LookPath("ssh"); err != nil {
+		sshPath, err := sshdiag.FindOpenSSH("ssh")
+		if err != nil {
 			a.notice = "Windows OpenSSH Client is not installed. Enable the optional OpenSSH Client capability first."
 			return
 		}
-		if err := exec.Command("cmd.exe", "/c", "start", "", "ssh", m.SSHAlias).Start(); err != nil {
+		if err := exec.Command("cmd.exe", "/c", "start", "", sshPath, m.SSHAlias).Start(); err != nil {
 			a.notice = "Could not open SSH terminal: " + err.Error()
 		}
 	})

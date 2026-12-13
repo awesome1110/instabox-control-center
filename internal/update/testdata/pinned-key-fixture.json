@@ -1,0 +1,14 @@
+{
+  "payload": {
+    "product": "InstaBox Control Center",
+    "version": "1.0.0",
+    "channel": "stable",
+    "os": "windows",
+    "arch": "amd64",
+    "url": "https://updates.example.test/InstaBoxControlCenter_v1.0.0.exe",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "notes": "Pinned public-key verification test fixture.",
+    "publishedAt": "2026-12-13T00:00:00Z"
+  },
+  "signature": "rGqcvKvcCMhZR5n/v1+sTuQLWZFR5AgJ56vnJYqgxnilTrjik9wnRwBAuTRU/K/2DZlX//4QYvyN2i9KfmJzDw=="
+}
