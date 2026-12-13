@@ -1,34 +1,25 @@
-InstaBox Control Center v1.0.0 validation
+InstaBox Control Center v1.0.1 validation
 Date: 2026-12-13
-Go toolchain: go version go1.23.2 linux/amd64
-Target: windows/amd64, CGO_ENABLED=0
+Go toolchain: go1.23.2 linux/amd64
 
 PASS: go test ./...
 PASS: go test -race ./...
-PASS: go vet ./...
-PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -unsafeptr=false ./...
-PASS: Windows x64 core test-binary cross-compilation
-PASS: Windows x64 portable-backup test-binary cross-compilation
-PASS: Windows x64 GUI executable cross-compilation
-PASS: PE format verification: PE32+ GUI executable, AMD64 (x86-64), 9 sections
-PASS: embedded .rsrc section present (application icon resources)
-PASS: Ed25519 pinned-key fixture verification
-PASS: SHA-256 artifact verification tests
-PASS: encrypted migration round-trip and wrong-passphrase/tamper tests
-PASS: race detector for all Go packages
+PASS: go vet -unsafeptr=false ./...
+PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -H=windowsgui' ./cmd/native
+PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/core
+PASS: PE format verification: PE32+ Windows GUI, AMD64
+PASS: source ZIP integrity verification
 
-Artifact:
-  File: InstaBoxControlCenter_v1.0.0.exe
-  Size: 7421952 bytes (7.1M)
-  SHA-256: dc07c4c312cf2467b87243e581d276f69f006a03328b61a9c1d813e0a2ec090c
+Executable: InstaBoxControlCenter_v1.0.1.exe
+Executable size: 7430656 bytes
+Executable SHA-256: c4bd9898d71b2719a716d4eed6406e797bfa5ea98f60962a906403c24a8754c9
 
-NOT RUN / external acceptance required:
-  - Running the GUI on a real Windows desktop (this environment can cross-compile but cannot execute the Windows GUI).
-  - Live InstaBox account inventory, lifecycle operations, metrics and SSH certificate issuance.
-  - Real SSH authentication after a provider resume/certificate refresh.
-  - Windows sign-in startup, tray, DPI and high-contrast visual acceptance.
-  - Clean-profile Windows migration restore.
-  - 72-hour continuous monitoring and resource-use soak.
-  - Hosting a production HTTPS signed-update manifest.
+Not verified in this build environment:
+- Actual Windows 11 GUI rendering and click/keyboard interaction.
+- Dark/light/high-contrast appearance at physical DPI scales.
+- Live InstaBox API operations and account isolation.
+- Actual SSH certificate issuance and login.
+- Real Windows startup registry and tray behavior.
+- 72-hour Windows soak test.
 
-A successful compile and automated tests do not prove live provider operation or production certification.
+A successful cross-build does not replace target-Windows and live-provider acceptance testing.

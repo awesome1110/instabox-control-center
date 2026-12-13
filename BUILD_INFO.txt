@@ -1,11 +1,13 @@
-InstaBox Control Center v1.0.0
-Build target: Windows 11 x64 (amd64)
-Toolchain: go version go1.23.2 linux/amd64
-CGO_ENABLED: 0
-Build flags: -trimpath -ldflags="-s -w -H=windowsgui"
-Executable: dist/InstaBoxControlCenter_v1.0.0.exe
-Size: 7421952 bytes (7.1M)
-SHA-256: dc07c4c312cf2467b87243e581d276f69f006a03328b61a9c1d813e0a2ec090c
-PE: PE32+ Windows GUI, AMD64
-Resources: .rsrc section present; application icon resources embedded
-Source: Go native Win32/GDI; system SQLite integration; no external Go module dependencies
+InstaBox Control Center v1.0.1
+Target: Windows x64
+Language: Go 1.23.2
+GUI: Native Win32/GDI
+CGO: disabled
+Build: GOOS=windows GOARCH=amd64 CGO_ENABLED=0
+Executable: InstaBoxControlCenter_v1.0.1.exe
+Executable size: 7430656 bytes
+SHA-256: c4bd9898d71b2719a716d4eed6406e797bfa5ea98f60962a906403c24a8754c9
+Release type: maintenance patch
+Changes: UI style fixes, Workspace Usage states, live writes enabled on startup and after restore
+Validation: automated tests, race tests, vet and Windows x64 cross-compilation passed
+External acceptance: Windows GUI, live provider/SSH and 72-hour soak still required

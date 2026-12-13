@@ -1,4 +1,4 @@
-# User Guide — v1.0.0
+# User Guide — v1.0.1
 
 ## Accounts and real inventory
 
@@ -6,7 +6,7 @@ Add each InstaBox workspace separately with its own API key. The application doe
 
 ## Live lifecycle actions
 
-The **Live writes** switch is session-scoped. It is OFF on every normal startup and after restore. Turn it on only when you intentionally want to pause or resume real provider machines. The application tracks the provider operation and verifies final state; if a request outcome is uncertain, it reconciles read-only instead of blindly resending a non-idempotent command.
+Live lifecycle controls are enabled automatically on every application launch and after restore. The top bar displays **LIVE WRITES ENABLED**. There is no separate enable switch. Manual pause/resume actions still show a confirmation dialog and require a freshly verified provider state. The application tracks the provider operation and verifies final state; if a request outcome is uncertain, it reconciles read-only instead of blindly resending a non-idempotent command. Startup never replays an interrupted or pending operation.
 
 ## Runtime and cooldown
 
@@ -14,7 +14,7 @@ Cooldown and runtime values are based on provider data. When a value is unavaila
 
 ## Automation
 
-Use the global automation pause to suspend scheduled tasks. Preview a schedule before saving it. A schedule will be revalidated at execution time. After an app restart, scheduled lifecycle actions do not run until Live writes is explicitly enabled for that session. Missed runs are skipped and recorded rather than replayed in a burst.
+Use the global automation pause to suspend scheduled tasks. Preview a schedule before saving it. A schedule will be revalidated at execution time. After an app restart, saved schedules remain active and may run only at their configured due time after the usual workspace, machine-state, cooldown and pending-operation checks. Missed runs are skipped and recorded rather than replayed in a burst. Use the global automation pause to stop scheduled tasks.
 
 ## SSH aliases and diagnostics
 

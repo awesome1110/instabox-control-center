@@ -152,6 +152,7 @@ type UI struct {
 	metricsRaw, metricsError, metricsMachine                                              string
 	usageRaw, usageError, usageAccount                                                    string
 	usageBusy                                                                             bool
+	usageLoadedAt                                                                         time.Time
 	metricsBusy                                                                           bool
 	metricsSince                                                                          time.Duration
 	selectedAccount                                                                       string
@@ -222,20 +223,17 @@ func main() {
 		return
 	}
 	defer e.Close()
-	e.SetLiveWritesEnabled(false)
-	liveActions, startHidden := false, false
+	// Live lifecycle controls are enabled for every interactive session by user request.
+	// This only authorizes explicitly initiated actions and configured schedules; it does
+	// not replay interrupted operations or issue arbitrary lifecycle requests at startup.
+	e.SetLiveWritesEnabled(true)
+	startHidden := false
 	for _, arg := range os.Args[1:] {
-		if arg == "--enable-live-actions" {
-			liveActions = true
-		}
 		if arg == "--tray" {
 			startHidden = true
 		}
 	}
-	if liveActions {
-		e.SetLiveWritesEnabled(true)
-	}
-	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, lastAccountHealth: map[string]string{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute, highContrast: readHighContrast()}
+	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: true, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, lastAccountHealth: map[string]string{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute, highContrast: readHighContrast(), keyboardFocus: -1}
 	ui.loadUIScale()
 	ui.loadNotificationSetting()
 	ui.loadStartupSetting()
@@ -504,6 +502,7 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 		for i := len(a.hits) - 1; i >= 0; i-- {
 			b := a.hits[i]
 			if x >= b.r.L && x < b.r.R && y >= b.r.T && y < b.r.B {
+				a.keyboardFocus = -1
 				b.f()
 				break
 			}
@@ -522,7 +521,15 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 				if call(u, "GetKeyState", 16)&0x8000 != 0 {
 					step = -1
 				}
-				a.keyboardFocus = (a.keyboardFocus + step + len(a.focusables)) % len(a.focusables)
+				if a.keyboardFocus < 0 {
+					if step > 0 {
+						a.keyboardFocus = 0
+					} else {
+						a.keyboardFocus = len(a.focusables) - 1
+					}
+				} else {
+					a.keyboardFocus = (a.keyboardFocus + step + len(a.focusables)) % len(a.focusables)
+				}
 			}
 			invalidate(h)
 			return 0
@@ -636,6 +643,7 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 					if parts[2] == "OK" {
 						a.usageRaw = parts[3]
 						a.usageError = ""
+						a.usageLoadedAt = time.Now()
 						a.notice = "Workspace usage updated."
 					} else {
 						a.usageError = parts[3]
@@ -899,7 +907,7 @@ func (a *UI) roundBox(x, y, w, h, radius int, fill, border uint32) {
 	call(g, "DeleteObject", pen)
 }
 func (a *UI) panel(x, y, w, h int) {
-	a.roundBox(x, y, w, h, 10, a.palette.panel, a.palette.edge)
+	a.roundBox(x, y, w, h, 12, a.palette.panel, a.palette.edge)
 }
 func (a *UI) glyph(x, y, size int, code rune, color uint32) {
 	fontSize := max(1, a.px(size))
@@ -989,6 +997,34 @@ func (a *UI) text(x, y, w, h, size int, bold bool, c uint32, s string) {
 	call(u, "DrawTextW", a.dc, W(s), ^uintptr(0), P(unsafe.Pointer(&r)), 0x20|0x4|0x800|0x8000)
 	call(g, "SelectObject", a.dc, old)
 }
+func (a *UI) textCentered(x, y, w, h, size int, bold bool, c uint32, s string) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	fontSize := max(1, a.px(size))
+	key := fmt.Sprintf("%d/%t", fontSize, bold)
+	f := a.fonts[key]
+	if f == 0 {
+		weight := uintptr(400)
+		if bold {
+			weight = 600
+		}
+		f = call(g, "CreateFontW", uintptr(int64(-fontSize)), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, W("Segoe UI"))
+		a.fonts[key] = f
+	}
+	old := call(g, "SelectObject", a.dc, f)
+	call(g, "SetBkMode", a.dc, 1)
+	call(g, "SetTextColor", a.dc, rgb(c))
+	r := rect{int32(a.px(x)), int32(a.px(y)), int32(a.px(x + w)), int32(a.px(y + h))}
+	call(u, "DrawTextW", a.dc, W(s), ^uintptr(0), P(unsafe.Pointer(&r)), 0x20|0x4|0x800|0x8000|0x1)
+	call(g, "SelectObject", a.dc, old)
+}
+
+func (a *UI) statusPill(x, y, w, h int, label string, color uint32) {
+	a.roundBox(x, y, w, h, h/2, a.palette.panel, color)
+	a.textCentered(x+7, y, w-14, h, 10, true, color, label)
+}
+
 func (a *UI) click(x, y, w, h int, f func()) {
 	if y < 0 || y+h > a.h {
 		return
@@ -1002,14 +1038,14 @@ func (a *UI) button(x, y, w, h int, s string, primary bool, f func()) {
 	}
 	c, edge, fg := a.palette.panel, a.palette.edge, a.palette.fg
 	if primary {
-		c, edge, fg = a.palette.selected, a.palette.accent, a.palette.accent
+		c, edge, fg = a.palette.accent, a.palette.accent, a.palette.bg
 	}
 	idx := len(a.focusables)
 	if idx == a.keyboardFocus {
 		edge = a.palette.accent
 	}
-	a.roundBox(x, y, w, h, 8, c, edge)
-	a.text(x+12, y, w-24, h, 13, true, fg, s)
+	a.roundBox(x, y, w, h, 9, c, edge)
+	a.textCentered(x+8, y, w-16, h, 12, true, fg, s)
 	a.focusables = append(a.focusables, focusTarget{label: s, action: f})
 	a.click(x, y, w, h, func() {
 		a.focus = ""
@@ -1100,9 +1136,11 @@ func (a *UI) render() {
 	a.box(sidebarW-1, 0, 1, a.h, p.edge)
 	a.glyph(20, 19, 27, 0xE753, p.accent)
 	if sidebarW > 100 {
-		a.text(55, 18, 140, 32, 22, true, p.fg, "INSTABOX")
-		a.text(56, 48, 140, 20, 10, true, p.muted, "CONTROL CENTER")
-		a.text(22, 87, 170, 22, 10, true, p.muted, "WORKSPACE")
+		a.text(55, 18, 150, 32, 22, true, p.fg, "INSTABOX")
+		if a.h >= 560 {
+			a.text(56, 48, 150, 20, 10, true, p.muted, "CONTROL CENTER")
+			a.text(22, 82, 180, 18, 9, true, p.muted, "NAVIGATION")
+		}
 	}
 	type navItem struct {
 		name  string
@@ -1111,7 +1149,15 @@ func (a *UI) render() {
 	pages := []navItem{{"Overview", 0xE80F}, {"Fleet health", 0xE9D9}, {"VPS management", 0xE964}, {"VPS organization", 0xE8D2}, {"SSH aliases", 0xE756}, {"SSH diagnostics", 0xE8A5}, {"VPS details", 0xE8A5}, {"Accounts", 0xE77B}, {"Scheduled tasks", 0xE787}, {"Operation queue", 0xE823}, {"Activity history", 0xE81C}, {"Runtime reports", 0xE9D2}, {"Runtime & cooldown", 0xE787}, {"VPS metrics", 0xE9D2}, {"Workspace usage", 0xE9D2}, {"Diagnostics & updates", 0xE946}, {"Settings", 0xE713}}
 	rowH, navGap, navStart := 32, 34, 100
 	if a.h < 700 {
-		rowH, navGap, navStart = 24, 25, 72
+		rowH, navGap, navStart = 25, 27, 70
+	}
+	if a.h < 560 {
+		navStart = 60
+	}
+	fitGap := (a.h - navStart - 76) / len(pages)
+	if fitGap < navGap {
+		navGap = max(16, fitGap)
+		rowH = max(14, navGap-2)
 	}
 	for i, item := range pages {
 		v := item.name
@@ -1120,16 +1166,8 @@ func (a *UI) render() {
 			continue
 		}
 		if a.page == v {
-			a.roundBox(8, y, sidebarW-16, rowH-2, 7, p.selected, p.selected)
+			a.roundBox(8, y, sidebarW-16, rowH-2, 8, p.selected, p.selected)
 			a.box(8, y+5, 3, rowH-12, p.accent)
-		}
-		iconColor := p.muted
-		if a.page == v {
-			iconColor = p.accent
-		}
-		a.glyph(21, y+6, 17, item.glyph, iconColor)
-		if sidebarW > 100 {
-			a.text(49, y, 145, rowH-2, 12, a.page == v, p.fg, v)
 		}
 		idx := len(a.focusables)
 		if idx == a.keyboardFocus {
@@ -1137,7 +1175,16 @@ func (a *UI) render() {
 			if a.page == v {
 				focusFill = p.selected
 			}
-			a.roundBox(8, y, sidebarW-16, rowH-2, 7, focusFill, p.accent)
+			// Draw focus decoration before text and glyphs so it never obscures labels.
+			a.roundBox(8, y, sidebarW-16, rowH-2, 8, focusFill, p.accent)
+		}
+		iconColor := p.muted
+		if a.page == v {
+			iconColor = p.accent
+		}
+		a.glyph(21, y+max(2, (rowH-17)/2), 17, item.glyph, iconColor)
+		if sidebarW > 100 {
+			a.text(49, y, sidebarW-61, rowH-2, 12, a.page == v, p.fg, v)
 		}
 		a.focusables = append(a.focusables, focusTarget{label: v, action: func() { a.page = v; a.scroll = 0; a.focus = "" }})
 		a.click(8, y, sidebarW-16, rowH-2, func() { a.page = v; a.scroll = 0; a.focus = "" })
@@ -1151,32 +1198,12 @@ func (a *UI) render() {
 	x := sidebarW + 24
 	ww := a.w - x - 24
 	a.box(sidebarW, 0, a.w-sidebarW, 55, p.side)
-	a.text(x, 0, max(120, ww-450), 55, 13, true, p.muted, "Infrastructure / "+a.page)
-	a.text(a.w-445, 0, 245, 55, 12, true, p.green, "LIVE INVENTORY ONLY")
-	liveLabel := "Enable live writes"
-	if a.liveActionsEnabled {
-		liveLabel = "Live writes ON"
-	}
-	a.button(a.w-171, 11, 147, 33, liveLabel, a.liveActionsEnabled, func() {
-		if !a.liveActionsEnabled {
-			a.ask("Enable REAL pause/resume commands? This can change running cloud machines and may affect your costs. Continue only if you understand the consequences.", func() {
-				a.liveActionsEnabled = true
-				a.e.SetLiveWritesEnabled(true)
-				a.notice = "Live lifecycle controls enabled for this session."
-			})
-		} else {
-			a.liveActionsEnabled = false
-			a.e.SetLiveWritesEnabled(false)
-			a.notice = "Live lifecycle controls disabled."
-		}
-	})
+	a.text(x, 0, max(120, ww-270), 55, 13, true, p.muted, "Infrastructure / "+a.page)
+	a.statusPill(a.w-238, 11, 214, 33, "LIVE WRITES ENABLED", p.green)
 	a.glyph(x, 75, 25, pageGlyph(a.page), p.accent)
 	a.text(x+38, 70, ww-38, 44, 28, true, p.fg, a.page)
-	scopeText := "Live InstaBox inventory · Read-only monitoring"
-	if a.liveActionsEnabled {
-		scopeText = "Live InstaBox inventory · Lifecycle controls enabled"
-	}
-	a.text(x, 117, ww, 24, 13, false, p.muted, scopeText+" · Runtime is application-tracked, not provider billing")
+	scopeText := "Live provider inventory · Lifecycle controls enabled · Runtime is application-tracked, not provider billing"
+	a.text(x, 117, ww, 24, 12, false, p.muted, scopeText)
 	if ww < 430 {
 		a.text(x, 150, ww, 60, 15, false, p.amber, "Enlarge the window or reduce application scaling to use this page.")
 		return
@@ -1218,7 +1245,7 @@ func (a *UI) render() {
 		a.settings(s, x, 155, ww)
 	}
 	if len(a.focusables) == 0 {
-		a.keyboardFocus = 0
+		a.keyboardFocus = -1
 	} else if a.keyboardFocus >= len(a.focusables) {
 		a.keyboardFocus = len(a.focusables) - 1
 	}
@@ -1231,9 +1258,9 @@ func (a *UI) render() {
 		if len(s.Accounts) == 0 {
 			status = "No InstaBox accounts connected · connect an API key to load actual provider inventory"
 		} else if a.liveActionsEnabled {
-			status = "Live monitoring and confirmed lifecycle controls enabled"
+			status = "Live monitoring and lifecycle controls enabled · Manual actions remain confirmation-gated · Interrupted operations are never replayed"
 		} else {
-			status = "Live monitoring · Read-only · Enable live writes explicitly to control real VPSs"
+			status = "Live monitoring unavailable · check application authorization state"
 		}
 	}
 	a.text(x, a.h-34, ww, 34, 12, false, p.muted, status)
@@ -1502,8 +1529,6 @@ func (a *UI) machines(s core.State, x, y, w int) {
 				}
 				a.ask("Preview: "+act+" "+m.Name+" at "+at.Local().Format("15:04:05 MST")+". Continue?", func() { a.result(a.e.Schedule(m.ID, act, at), "One-time schedule created") })
 			})
-		} else if !m.Demo && !a.liveActionsEnabled {
-			a.text(bx, y+101, 300, 30, 12, false, p.amber, "Enable live writes above to control this VPS.")
 		}
 		y += 157
 	}
@@ -1855,6 +1880,7 @@ func (a *UI) loadUsage(accountID string) {
 	a.usageAccount = accountID
 	a.usageRaw = ""
 	a.usageError = ""
+	a.usageLoadedAt = time.Time{}
 	go func() {
 		raw, err := a.e.FetchUsage(accountID)
 		if err != nil {
@@ -1867,60 +1893,130 @@ func (a *UI) loadUsage(accountID string) {
 
 func (a *UI) workspaceUsage(s core.State, x, y, w int) {
 	p := a.palette
-	a.text(x, y, w, 28, 13, false, p.muted, "Workspace-level machine, snapshot and storage usage. Each request uses the selected workspace's own API key.")
-	y += 36
+	y -= a.scroll
+	a.text(x, y, w, 26, 12, false, p.muted, "Provider-reported machine, snapshot, storage and quota usage. Each workspace is queried with its own API credential.")
+	y += 38
 	if len(s.Accounts) == 0 {
-		a.panel(x, y, w, 80)
-		a.text(x+14, y+12, w-28, 55, 14, false, p.muted, "Connect an InstaBox workspace to inspect its current usage and provider limits.")
+		a.panel(x, y, w, 154)
+		a.glyph(x+18, y+20, 30, 0xE77B, p.accent)
+		a.text(x+64, y+14, w-82, 28, 18, true, p.fg, "Connect a workspace to get started")
+		a.text(x+64, y+48, w-82, 52, 12, false, p.muted, "Usage is fetched directly from InstaBox. No sample values or estimated quotas are shown.")
+		a.button(x+64, y+104, 164, 34, "Open Accounts", true, func() { a.page = "Accounts"; a.scroll = 0 })
 		return
 	}
 	for _, ac := range s.Accounts {
-		if y+52 > a.h-34 {
+		if y+68 < 0 {
+			y += 78
+			continue
+		}
+		if y > a.h-34 {
 			break
 		}
-		a.panel(x, y, w, 46)
-		a.text(x+12, y, w/2-18, 46, 13, true, p.fg, ac.Name+" · "+ac.Workspace)
-		if a.usageBusy && a.usageAccount == ac.ID {
-			a.text(x+w-250, y, 130, 46, 11, false, p.accent, "Loading usage…")
+		a.panel(x, y, w, 68)
+		a.glyph(x+14, y+18, 25, 0xE77B, p.accent)
+		nameW := max(120, w-390)
+		a.text(x+52, y+8, nameW, 24, 14, true, p.fg, ac.Name)
+		workspace := ac.Workspace
+		if workspace == "" {
+			workspace = "Workspace identity not available"
 		}
-		a.button(x+w-116, y+7, 104, 32, "Load usage", a.usageAccount == ac.ID && a.usageRaw != "", func() { a.loadUsage(ac.ID) })
-		y += 54
-		if a.usageAccount == ac.ID {
-			if a.usageError != "" {
-				a.panel(x, y, w, 58)
-				a.text(x+12, y+8, w-24, 44, 11, false, p.red, a.usageError)
-				y += 66
+		a.text(x+52, y+34, nameW, 20, 10, false, p.muted, workspace)
+		stateLabel, stateColor := "CONNECTED", p.green
+		if !ac.Enabled {
+			stateLabel, stateColor = "DISABLED", p.amber
+		} else if ac.RateLimitedUntil.After(time.Now()) {
+			stateLabel, stateColor = "RATE LIMITED", p.amber
+		} else if ac.Health != "Connected" && ac.Health != "" {
+			stateLabel, stateColor = "CHECK STATUS", p.amber
+		}
+		a.statusPill(x+w-270, y+19, 112, 28, stateLabel, stateColor)
+		loadLabel := "Load usage"
+		if a.usageBusy && a.usageAccount == ac.ID {
+			loadLabel = "Loading…"
+		} else if a.usageAccount == ac.ID && a.usageRaw != "" {
+			loadLabel = "Refresh usage"
+		}
+		a.button(x+w-146, y+15, 132, 38, loadLabel, !(a.usageBusy && a.usageAccount == ac.ID), func() { a.loadUsage(ac.ID) })
+		y += 80
+
+		if a.usageAccount != ac.ID {
+			a.roundBox(x, y, w, 64, 9, p.side, p.edge)
+			a.text(x+14, y+8, w-28, 21, 13, true, p.fg, "Usage not loaded")
+			a.text(x+14, y+32, w-28, 24, 11, false, p.muted, "Select Load usage to retrieve the latest figures directly from this workspace.")
+			y += 74
+			continue
+		}
+		if a.usageBusy {
+			a.roundBox(x, y, w, 66, 9, p.side, p.edge)
+			a.text(x+14, y+8, w-28, 22, 13, true, p.accent, "Retrieving workspace usage…")
+			a.text(x+14, y+34, w-28, 22, 11, false, p.muted, "Waiting for the provider response. This request does not change VPS state.")
+			y += 76
+			continue
+		}
+		if a.usageError != "" {
+			a.roundBox(x, y, w, 78, 9, p.panel, p.red)
+			a.text(x+14, y+7, w-190, 24, 13, true, p.red, "Usage request failed")
+			a.text(x+14, y+32, w-190, 38, 11, false, p.muted, a.usageError)
+			a.button(x+w-154, y+22, 138, 34, "Retry request", false, func() { a.loadUsage(ac.ID) })
+			y += 88
+			continue
+		}
+		if a.usageRaw == "" {
+			a.roundBox(x, y, w, 64, 9, p.side, p.edge)
+			a.text(x+14, y+8, w-28, 21, 13, true, p.fg, "Usage not loaded yet")
+			a.text(x+14, y+32, w-28, 24, 11, false, p.muted, "Load usage to see provider-reported limits and current consumption.")
+			y += 74
+			continue
+		}
+
+		var decoded any
+		decoder := json.NewDecoder(strings.NewReader(a.usageRaw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&decoded); err != nil {
+			a.roundBox(x, y, w, 76, 9, p.panel, p.red)
+			a.text(x+14, y+8, w-28, 24, 13, true, p.red, "Could not read provider usage response")
+			a.text(x+14, y+34, w-28, 34, 11, false, p.muted, err.Error())
+			y += 86
+			continue
+		}
+		lines := make([]metricLine, 0, 24)
+		flattenMetricValue(decoded, "", &lines, 0)
+		if len(lines) == 0 {
+			a.roundBox(x, y, w, 76, 9, p.side, p.edge)
+			a.text(x+14, y+8, w-28, 24, 13, true, p.fg, "No displayable usage fields")
+			a.text(x+14, y+34, w-28, 34, 11, false, p.muted, "The provider response was retained, but it did not contain recognized numeric usage fields. No quota values have been inferred.")
+			y += 86
+			continue
+		}
+		stamp := "Provider response received"
+		if !a.usageLoadedAt.IsZero() {
+			stamp = "Response received " + a.usageLoadedAt.Local().Format("2006-01-02 15:04:05 MST")
+		}
+		a.text(x, y, w-12, 25, 15, true, p.fg, "Provider-reported usage")
+		a.text(x+w-270, y, 258, 25, 10, false, p.muted, stamp)
+		y += 32
+		colGap := 12
+		cardW := (w - colGap) / 2
+		for i, line := range lines {
+			col := i % 2
+			row := i / 2
+			cx := x + col*(cardW+colGap)
+			cy := y + row*72
+			if cy+62 < 0 || cy+62 > a.h-34 {
 				continue
 			}
-			if a.usageRaw != "" {
-				var decoded any
-				decoder := json.NewDecoder(strings.NewReader(a.usageRaw))
-				decoder.UseNumber()
-				if err := decoder.Decode(&decoded); err != nil {
-					a.panel(x, y, w, 58)
-					a.text(x+12, y+8, w-24, 44, 11, false, p.red, "Could not parse usage response: "+err.Error())
-					y += 66
-					continue
-				}
-				lines := make([]metricLine, 0, 24)
-				flattenMetricValue(decoded, "", &lines, 0)
-				if len(lines) == 0 {
-					a.panel(x, y, w, 58)
-					a.text(x+12, y+8, w-24, 44, 11, false, p.muted, "Provider returned valid usage data but no displayable fields were found.")
-					y += 66
-					continue
-				}
-				for _, line := range lines {
-					if y+34 > a.h-34 {
-						break
-					}
-					a.roundBox(x, y, w, 31, 5, p.panel, p.edge)
-					a.text(x+10, y, w*2/3-15, 31, 11, false, p.muted, line.Label)
-					a.text(x+w*2/3, y, w/3-10, 31, 12, true, p.fg, line.Value)
-					y += 35
-				}
+			fill := p.panel
+			if row%2 == 1 {
+				fill = p.side
 			}
+			a.roundBox(cx, cy, cardW, 62, 9, fill, p.edge)
+			a.text(cx+12, cy+6, cardW-24, 19, 10, false, p.muted, line.Label)
+			a.text(cx+12, cy+27, cardW-24, 27, 14, true, p.fg, line.Value)
 		}
+		y += ((len(lines)+1)/2)*72 + 16
+	}
+	if y > a.h-42 {
+		a.text(x, a.h-58, w, 18, 10, false, p.muted, "Scroll to view remaining workspaces and usage fields.")
 	}
 }
 
@@ -2172,7 +2268,7 @@ func (a *UI) tasks(s core.State, x, y, w int) {
 			a.notice = "Automation resumed. Overdue schedules will be revalidated and missed runs skipped."
 		}
 	})
-	a.text(x+232, y, w-232, 34, 11, false, p.muted, "Live writes remain session-scoped and OFF after restart. Pausing automation does not pause running VPSs.")
+	a.text(x+232, y, w-232, 34, 11, false, p.muted, "Live lifecycle controls are enabled on startup. Only saved schedules run at their configured times; pausing automation does not pause running VPSs.")
 	y += 44
 	if m, ok := core.Find(s, a.selected); ok && m.Demo == !a.live && !m.Uncertain {
 		panelH := 172
@@ -2522,7 +2618,7 @@ func (a *UI) importFullBackup() {
 		a.result(err, "")
 		return
 	}
-	preview := fmt.Sprintf("RESTORE PREVIEW\nBackup version: %s · schema %d\nCreated: %s\nAccounts: %d\nVPS records: %d\nSSH identities: %d\nSchedules: %d\nOperations: %d\nFile size: %.1f KB\n\nThe backup authentication tag and required account/SSH secrets have been verified. Import will mark provider states uncertain and keep live-write authorization OFF.", summary.AppVersion, summary.Schema, summary.CreatedAt.Local().Format("2006-01-02 15:04:05 MST"), summary.AccountCount, summary.MachineCount, summary.SSHIdentityCount, summary.ScheduleCount, summary.OperationCount, float64(summary.SizeBytes)/1024)
+	preview := fmt.Sprintf("RESTORE PREVIEW\nBackup version: %s · schema %d\nCreated: %s\nAccounts: %d\nVPS records: %d\nSSH identities: %d\nSchedules: %d\nOperations: %d\nFile size: %.1f KB\n\nThe backup authentication tag and required account/SSH secrets have been verified. Import will mark provider states uncertain. Live lifecycle controls remain enabled, but no pending or interrupted operation will be replayed.", summary.AppVersion, summary.Schema, summary.CreatedAt.Local().Format("2006-01-02 15:04:05 MST"), summary.AccountCount, summary.MachineCount, summary.SSHIdentityCount, summary.ScheduleCount, summary.OperationCount, float64(summary.SizeBytes)/1024)
 	a.ask(preview+"\n\nProceed? A full encrypted safety backup of the current accounts/secrets and a SQLite safety copy must be created before import.", func() {
 		// Export a full safety snapshot first; if current credentials/SSH material are incomplete, abort rather than make rollback impossible.
 		safetySnapshot, safetyErr := a.e.ExportPortableSnapshot()
@@ -2562,7 +2658,8 @@ func (a *UI) importFullBackup() {
 		if err := a.applyStartupSetting(bundle.UI.StartupEnabled, bundle.UI.StartMinimized); err != nil {
 			a.notice = "Migration restored, but Windows startup preference could not be applied: " + err.Error()
 		}
-		a.liveActionsEnabled = false // never import a prior session's live-write authorization
+		a.liveActionsEnabled = true
+		a.e.SetLiveWritesEnabled(true)
 		a.selected, a.query, a.selectedAccount, a.key, a.name = "", "", "", "", ""
 		a.selectedIDs = map[string]bool{}
 		a.clearFonts()
@@ -2611,6 +2708,10 @@ func (a *UI) settings(s core.State, x, y, w int) {
 	a.button(x, y+42, 130, 38, "Dark mode", !s.Light, func() { a.result(a.e.SetLight(false), "Theme saved") })
 	a.button(x+145, y+42, 130, 38, "Light mode", s.Light, func() { a.result(a.e.SetLight(true), "Theme saved") })
 	y += 96
+	a.text(x, y, w, 28, 18, true, p.fg, "Live lifecycle controls")
+	a.statusPill(x, y+34, 174, 30, "ENABLED ON STARTUP", p.green)
+	a.text(x+190, y+32, w-190, 38, 11, false, p.muted, "Pause/resume controls are available every session and after restore. Manual actions still require confirmation; interrupted operations are reconciled read-only and never replayed automatically.")
+	y += 86
 	a.text(x, y, w, 28, 18, true, p.fg, "Display scaling")
 	windowsPercent := int(math.Round(float64(a.dpi) / 96.0 * 100))
 	uiPercent := int(math.Round(a.userScale * 100))
@@ -2663,8 +2764,8 @@ func (a *UI) settings(s core.State, x, y, w int) {
 				a.selected = ""
 				a.selectedIDs = map[string]bool{}
 				a.query = ""
-				a.liveActionsEnabled = false
-				a.e.SetLiveWritesEnabled(false)
+				a.liveActionsEnabled = true
+				a.e.SetLiveWritesEnabled(true)
 			}
 		})
 	})
@@ -2729,7 +2830,7 @@ func (a *UI) settings(s core.State, x, y, w int) {
 			a.notice = "The app will open normally when you sign in to Windows."
 		}
 	})
-	a.text(x, y+83, w, 34, 12, false, p.muted, "Uses the current Windows user's Startup registry entry; no administrator permission is required. Startup never enables live VPS writes automatically. Keep the EXE at the same path or toggle startup off/on after moving it.")
+	a.text(x, y+83, w, 34, 12, false, p.muted, "Uses the current Windows user's Startup registry entry; no administrator permission is required. Live lifecycle controls are enabled on every launch, but interrupted operations are only reconciled read-only. Keep the EXE at the same path or toggle startup off/on after moving it.")
 	y += 130
 	a.text(x, y, w, 32, 18, true, p.fg, "Notification rules and quiet hours")
 	rules := s.Notifications

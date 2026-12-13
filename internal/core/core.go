@@ -22,7 +22,7 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string
@@ -715,7 +715,7 @@ func (e *Engine) QueueAction(mid, action string) error {
 	}
 	if !e.liveWritesEnabled {
 		e.mu.Unlock()
-		return fmt.Errorf("live lifecycle writes are disabled for this session; enable Live writes explicitly before submitting or executing scheduled actions")
+		return fmt.Errorf("live lifecycle writes are disabled in this engine session; the desktop application must initialize its session authorization before live operations")
 	}
 	i := machineIndex(&e.st, mid)
 	if i < 0 {

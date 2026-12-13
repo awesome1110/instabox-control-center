@@ -1,6 +1,6 @@
-# Product Requirements Roadmap — v1.0.0
+# Product Requirements Roadmap — v1.0.1
 
-The authoritative requirements are in `PRODUCT_REQUIREMENTS_v1.0.0.md`.
+The current requirements, including v1.0.1 amendments, are in `PRODUCT_REQUIREMENTS_v1.0.1.md`.
 
 ## Milestone roll-up included in v1.0.0
 
@@ -29,3 +29,10 @@ The authoritative requirements are in `PRODUCT_REQUIREMENTS_v1.0.0.md`.
 ## External gates
 
 See `RELEASE_ACCEPTANCE.md`. Live account/API/SSH behavior, Windows GUI behavior, resource budgets, and 72-hour soak cannot be proven by unit tests or cross-compilation.
+
+
+## v1.0.1 maintenance amendments
+
+- Live lifecycle controls are enabled automatically on every GUI launch and after restore; manual actions remain confirmation-gated.
+- Startup recovery never replays interrupted lifecycle operations.
+- UI consistency fixes include sidebar focus draw order, neutral initial focus, shared button/panel/status styles, and explicit Workspace Usage states.

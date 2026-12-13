@@ -1,6 +1,27 @@
 # Changelog
 
-## v1.0.0 — Feature-complete release candidate
+## v1.0.1 — UI consistency and live-write startup behavior
+
+### Visual fixes
+- Fixed the sidebar focus-ring draw order so keyboard focus decoration no longer paints over navigation labels.
+- Start with neutral keyboard focus; Tab and Shift+Tab move focus predictably.
+- Renamed the sidebar section label to NAVIGATION and improved nav text width/vertical centering.
+- Standardized card corner radius, button alignment, primary-button contrast and status-pill styling.
+- Reworked Workspace Usage with account health pills, explicit not-loaded/loading/error/empty states, refresh actions and two-column provider-metric cards.
+- Added a visible scroll hint when additional usage fields/workspaces are below the fold.
+
+### Live-write behavior
+- Live lifecycle controls are enabled on every GUI startup and immediately after successful database or encrypted migration restore.
+- Removed the top-bar enable/disable toggle; the top bar now displays a persistent LIVE WRITES ENABLED status.
+- Manual lifecycle actions remain confirmation-gated and require fresh provider state.
+- Startup recovery remains read-only: interrupted or uncertain operations are reconciled, never blindly replayed.
+- Existing saved schedules remain user-authorized instructions and execute only at their due time after provider/account/state/cooldown checks.
+
+### Validation boundary
+- Automated Go tests, race tests, static analysis and Windows x64 cross-compilation are required for this patch.
+- Live Windows rendering, real InstaBox pause/resume, SSH and restore acceptance still require testing on the target Windows machine.
+
+## v1.0.0 — Feature-complete release candidate (superseded by v1.0.1)
 
 This release consolidates the remaining v0.9.x roadmap milestones on top of the v0.9.2 reliability baseline.
 

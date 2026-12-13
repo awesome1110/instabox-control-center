@@ -1,15 +1,17 @@
-# v1.0.0 Release Acceptance Checklist
+# v1.0.1 Release Acceptance Checklist
 
 Run these checks on the target Windows 11 machine before treating this release candidate as production-certified.
 
 ## Installation and startup
-- [ ] Launch `InstaBoxControlCenter_v1.0.0.exe` from a normal user profile.
+- [ ] Launch `InstaBoxControlCenter_v1.0.1.exe` from a normal user profile.
 - [ ] Confirm no Go/Rust/Visual Studio/Node/Python runtime is needed.
 - [ ] Enable Run at Windows startup; sign out/in and verify it launches once.
 - [ ] Enable Start minimized; verify tray behavior and restore/exit behavior.
 - [ ] Disable startup; confirm the registry startup entry is removed.
 
 ## Display and accessibility
+- [ ] Confirm sidebar navigation labels are visible with initial neutral keyboard focus; Tab/Shift+Tab focus rings must not obscure text.
+- [ ] Inspect Workspace Usage with no accounts, one account not loaded, loading, API error, empty provider response and populated metrics.
 - [ ] Test 100%, 125%, 150% and 200% Windows display scaling.
 - [ ] Move between monitors with different DPI settings.
 - [ ] Test narrow window widths and collapsed navigation.
@@ -21,12 +23,13 @@ Run these checks on the target Windows 11 machine before treating this release c
 - [ ] Connect at least two separate InstaBox workspaces with their own API keys.
 - [ ] Confirm inventory is fetched from each workspace and no fictional VPS appears.
 - [ ] Confirm identical provider machine IDs in different workspaces remain isolated.
-- [ ] Verify read-only startup; no lifecycle POST occurs until Live writes is enabled.
-- [ ] Enable Live writes explicitly and pause/resume one test VPS.
+- [ ] Verify the top bar reports LIVE WRITES ENABLED immediately after startup.
+- [ ] Confirm startup does not replay interrupted/uncertain operations; recovery performs read-only reconciliation only.
+- [ ] Pause/resume one test VPS and confirm the manual confirmation dialog, provider operation tracking and final state verification.
 - [ ] Disconnect during an operation; restart the app and confirm read-only reconciliation without blind replay.
 - [ ] Trigger a provider 429 response in a test workspace; confirm only that workspace backs off.
 - [ ] Confirm global automation pause stops due scheduled actions.
-- [ ] Confirm due schedules are skipped/audited when live writes are OFF after restart.
+- [ ] Confirm saved schedules execute only at their configured due time after account, machine, state, pending-operation and cooldown checks; missed runs are skipped/audited.
 - [ ] Confirm a schedule preview blocks stale, pending, cooldown, rate-limited or invalid machine states.
 
 ## SSH
@@ -47,7 +50,7 @@ Run these checks on the target Windows 11 machine before treating this release c
 - [ ] Confirm API keys/private SSH keys are not present in plaintext in the backup.
 - [ ] Restore into a clean Windows profile or test machine.
 - [ ] Confirm workspaces, machines, tags, groups, saved views, schedules and settings restore.
-- [ ] Confirm live writes are OFF after restore and SSH certificates are regenerated.
+- [ ] Confirm live writes are enabled after restore, provider machine states remain uncertain until fresh sync, interrupted operations are not replayed, and SSH certificates are regenerated.
 - [ ] Confirm wrong passphrase and corrupted backup are rejected without replacing the current database.
 
 ## Diagnostics and updates

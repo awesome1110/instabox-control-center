@@ -138,7 +138,10 @@ Priority definitions: **P0** = release-critical reliability/security; **P1** = c
 #### REQ-OPS-001 — Pause/resume controls (P0)
 - Support individual pause/resume and reviewed bulk operations.
 - Display the expected target state and selected machine count before bulk submission.
-- Require explicit live-write authorization and confirmation for lifecycle actions.
+- Live lifecycle authorization is enabled automatically for each GUI session and after successful restore; no separate enable/disable switch is presented.
+- Manual pause/resume actions still require a confirmation dialog and freshly verified provider state.
+- Saved schedules are treated as explicit user instructions and may execute only at their configured due time after all workspace, machine, pending-operation, rate-limit and cooldown checks.
+- Startup must never replay interrupted, ambiguous or pending operations; recovery remains read-only.
 - Prevent conflicting operations for the same workspace/machine while an operation is pending or ambiguous.
 
 #### REQ-OPS-002 — Durable operation state machine (P0)
@@ -325,7 +328,8 @@ Priority definitions: **P0** = release-critical reliability/security; **P1** = c
 - Register/unregister only for the current user through `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - Do not require administrator privileges or write to HKLM.
 - Support optional start minimized to tray.
-- Startup must never enable live VPS writes or execute pending lifecycle commands automatically.
+- The GUI enables live lifecycle authorization automatically at startup as a user-requested product behavior.
+- Startup must never replay interrupted, ambiguous or pending lifecycle operations. Only previously configured schedules may execute at their configured due time after full precondition checks; missed runs are skipped according to policy.
 - Include startup preferences in encrypted migration backup and restore.
 - Detect when the EXE has moved and guide the user to refresh the startup registration.
 
@@ -390,7 +394,7 @@ Priority definitions: **P0** = release-critical reliability/security; **P1** = c
 - Full migration backups must use authenticated encryption and versioned metadata.
 - Backup passphrases must never be stored alongside the backup.
 - Restored credentials must be validated independently per workspace before live operations are enabled.
-- Live-write authorization must be off by default at startup and after restore.
+- The GUI enables live-write authorization on startup and after successful restore. This authorization does not itself submit a lifecycle request. Manual actions remain confirmation-gated, scheduled actions require a saved schedule and full precondition checks, and interrupted operations are always reconciled read-only without blind replay.
 - Any future background service must use least privilege and ACL-restricted IPC.
 - Security-sensitive operations must be auditable without recording secret values.
 
@@ -486,3 +490,12 @@ The following requirements from the v0.9.1 Product Improvement Requirements road
 ## Appendix B — Provider contract discipline
 
 Provider API field names, endpoint paths, scopes, cooldown semantics, and operation states must be taken from the current official InstaBox API documentation or verified live responses. If the provider does not expose a value, the application must show it as unavailable rather than infer or fabricate it. Changes to the provider contract require updated fixtures, contract tests, and acceptance evidence.
+
+
+## v1.0.1 amendments — UI and live-write behavior
+
+The v1.0.1 maintenance release clarifies and supersedes the v1.0.0 live-write startup defaults: live lifecycle controls are enabled automatically at every GUI launch and after successful restore. The separate top-bar enable/disable control is removed. Manual pause/resume actions remain confirmation-gated; no interrupted operation is ever replayed at startup.
+
+The UI must use a consistent design system across every page: shared panel/button/input/status styles, visible navigation labels, neutral initial keyboard focus, keyboard focus decorations drawn behind text, responsive widths, explicit empty/loading/error/stale states, and DPI-aware sizing. Workspace Usage must display account connection state, not-loaded/loading/error/populated states, provider sample values only, and clear refresh actions.
+
+The initial screenshot review found a concrete sidebar rendering defect: the keyboard-focus rectangle was painted after the first navigation label and obscured it. v1.0.1 fixes the draw order and starts with no focused control until the user presses Tab.

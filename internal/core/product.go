@@ -11,7 +11,7 @@ import (
 )
 
 // SetLiveWritesEnabled changes the in-memory authorization for lifecycle writes.
-// It is intentionally not persisted: every application session starts read-only.
+// It is intentionally not persisted. The desktop GUI explicitly enables it on each launch.
 func (e *Engine) SetLiveWritesEnabled(enabled bool) {
 	e.mu.Lock()
 	e.liveWritesEnabled = enabled
