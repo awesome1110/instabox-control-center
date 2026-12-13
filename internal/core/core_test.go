@@ -851,3 +851,257 @@ func TestWorkspaceUsageUsesWorkspaceScopedKey(t *testing.T) {
 		t.Fatalf("unexpected usage payload: %s", raw)
 	}
 }
+
+func TestProviderCooldownFieldsAreReadFromMachineResponse(t *testing.T) {
+	var top RemoteMachine
+	if err := json.Unmarshal([]byte(`{"id":"m1","name":"box","state":"suspended","cooldownUntil":"2026-12-13T04:00:00Z","maxRunMinutes":120}`), &top); err != nil {
+		t.Fatal(err)
+	}
+	if top.ProviderCooldownUntil().Format(time.RFC3339) != "2026-12-13T04:00:00Z" || top.ProviderMaxRunMinutes() != 120 {
+		t.Fatalf("top-level provider cooldown fields not decoded: %+v", top)
+	}
+	var nested RemoteMachine
+	if err := json.Unmarshal([]byte(`{"id":"m2","name":"box2","state":"suspended","runtime":{"cooldownUntil":"2026-12-13T05:00:00Z","maxRunMinutes":180}}`), &nested); err != nil {
+		t.Fatal(err)
+	}
+	if nested.ProviderCooldownUntil().Format(time.RFC3339) != "2026-12-13T05:00:00Z" || nested.ProviderMaxRunMinutes() != 180 {
+		t.Fatalf("nested provider cooldown fields not decoded: %+v", nested)
+	}
+}
+
+func TestMachineCooldownAPIErrorParsesExpiryAndRetryAfter(t *testing.T) {
+	until := time.Now().UTC().Add(4 * time.Minute).Truncate(time.Second)
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"code": "machine_cooldown", "message": "machine is cooling down",
+		"retryAfterSeconds": 240, "cooldownUntil": until.Format(time.RFC3339),
+	}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	a := NewAPI()
+	a.base = srv.URL
+	err := a.request("fake", http.MethodGet, "/machines/m1", nil, "", nil)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != "machine_cooldown" {
+		t.Fatalf("expected machine_cooldown APIError, got %v", err)
+	}
+	if ae.CooldownUntil.IsZero() || ae.CooldownUntil.Sub(until) > time.Second || ae.RetryAfter < 239*time.Second {
+		t.Fatalf("cooldown metadata not preserved: %+v", ae)
+	}
+}
+
+func TestCooldownTickNotifiesOnceAndQueuesOneShotSSH(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "acct-cool", Name: "Production", Enabled: true, Health: "Connected"}},
+		Machines: []Machine{{ID: "acct-cool/m1", ProviderID: "m1", Account: "acct-cool", Name: "production-box", State: "PAUSED", SSHAlias: "myvps1", CooldownUntil: now.Add(-time.Second), AutoReconnectSSH: true}},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.Tick(now)
+	s, _ := e.Snapshot()
+	m, ok := Find(s, "acct-cool/m1")
+	if !ok || m.CooldownNotifiedAt.IsZero() || !m.CooldownNotificationPending || !m.SSHReconnectReady || m.AutoReconnectSSH {
+		t.Fatalf("cooldown completion did not notify and queue one-shot SSH: %+v", m)
+	}
+	if len(e.PendingSSHReconnects()) != 1 || len(e.PendingCooldownNotifications()) != 1 {
+		t.Fatal("pending cooldown actions not exposed to UI")
+	}
+	if err := e.MarkSSHReconnectLaunched(m.ID, true, "ssh myvps1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.MarkCooldownNotificationDelivered(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.Tick(now.Add(2 * time.Second))
+	s, _ = e.Snapshot()
+	m, _ = Find(s, "acct-cool/m1")
+	if m.SSHReconnectReady || m.CooldownNotificationPending {
+		t.Fatal("cooldown notification or SSH launch was repeated")
+	}
+	count := 0
+	for _, ev := range s.Events {
+		if ev.Machine == m.Name && ev.Action == "Runtime cooldown" && strings.Contains(ev.Result, "COOLDOWN ENDED") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("cooldown end event repeated %d times", count)
+	}
+}
+
+func TestAutoSSHReconnectRequiresAliasConnectedAccountAndActiveCooldown(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "acct-cool", Name: "Production", Enabled: true, Health: "Connected"}},
+		Machines: []Machine{{ID: "acct-cool/m1", ProviderID: "m1", Account: "acct-cool", Name: "production-box", State: "PAUSED", CooldownUntil: now.Add(time.Minute)}},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["acct-cool"] = "fake"
+	e.mu.Unlock()
+	if err := e.SetAutoReconnectSSH("acct-cool/m1", true); err == nil || !strings.Contains(err.Error(), "SSH alias") {
+		t.Fatalf("auto reconnect should require an alias: %v", err)
+	}
+	if err := e.SetSSHAlias("acct-cool/m1", "myvps1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetAutoReconnectSSH("acct-cool/m1", true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := e.Snapshot()
+	m, _ := Find(s, "acct-cool/m1")
+	if !m.AutoReconnectSSH {
+		t.Fatal("one-shot auto reconnect was not persisted")
+	}
+	if err := e.SetAutoReconnectSSH("acct-cool/m1", false); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = e.Snapshot()
+	m, _ = Find(s, "acct-cool/m1")
+	if m.AutoReconnectSSH || m.SSHReconnectReady {
+		t.Fatal("user cancellation did not clear queued reconnect")
+	}
+}
+
+func TestResumeIsBlockedWhileProviderCooldownActive(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "acct-cool", Name: "Production", Enabled: true, Health: "Connected"}},
+		Machines: []Machine{{ID: "acct-cool/m1", ProviderID: "m1", Account: "acct-cool", Name: "production-box", State: "PAUSED", Seen: now, CooldownUntil: now.Add(3 * time.Minute)}},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["acct-cool"] = "fake"
+	if i := machineIndex(&e.st, "acct-cool/m1"); i >= 0 {
+		e.st.Machines[i].Uncertain = false
+	}
+	e.mu.Unlock()
+	if err := e.QueueAction("acct-cool/m1", "Resume"); err == nil || !strings.Contains(err.Error(), "cooldown is active") {
+		t.Fatalf("resume should be blocked by provider cooldown, got %v", err)
+	}
+}
+
+func TestCooldownRemainingFormatting(t *testing.T) {
+	cases := map[time.Duration]string{
+		0: "00:00", 59 * time.Second: "00:59", 61 * time.Second: "01:01",
+		61 * time.Minute: "01:01:00", 2*time.Hour + 3*time.Minute + 4*time.Second: "02:03:04",
+	}
+	for input, want := range cases {
+		if got := CooldownRemaining(input); got != want {
+			t.Fatalf("CooldownRemaining(%v) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestAutoSSHReconnectCanBeArmedBeforeNextCooldown(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "acct-arm", Name: "Workspace", Enabled: true, Health: "Connected"}},
+		Machines: []Machine{{ID: "acct-arm/m1", ProviderID: "m1", Account: "acct-arm", Name: "box", State: "RUNNING", SSHAlias: "myvps1"}},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["acct-arm"] = "fake"
+	e.mu.Unlock()
+	if err := e.SetAutoReconnectSSH("acct-arm/m1", true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := e.Snapshot()
+	m, _ := Find(s, "acct-arm/m1")
+	if !m.AutoReconnectSSH || !m.CooldownUntil.IsZero() {
+		t.Fatalf("auto-connect should be armed for the next provider cooldown without inventing one: %+v", m)
+	}
+	// The provider later reports a real cooldown; the existing one-shot arm is retained.
+	applyInventory(&s, "acct-arm", []RemoteMachine{{ID: "m1", Name: "box", State: "suspended", CooldownUntil: now.Add(time.Minute)}}, now)
+	m, _ = Find(s, "acct-arm/m1")
+	if !m.AutoReconnectSSH || !m.CooldownUntil.After(now) {
+		t.Fatalf("provider cooldown did not retain the one-shot arm: %+v", m)
+	}
+}
+
+func TestApplyInventorySurfacesProviderCooldown(t *testing.T) {
+	now := time.Now().UTC()
+	until := now.Add(12 * time.Minute).Truncate(time.Second)
+	s := State{Accounts: []Account{{ID: "acct", Name: "Workspace", Enabled: true}}}
+	applyInventory(&s, "acct", []RemoteMachine{{ID: "m1", Name: "box", State: "suspended", CooldownUntil: until, MaxRunMinutes: 120}}, now)
+	m, ok := Find(s, "acct/m1")
+	if !ok || !m.CooldownUntil.Equal(until) || m.MaxRunMinutes != 120 || !m.CooldownNotificationPending {
+		t.Fatalf("provider cooldown wasn't surfaced in local state: %+v", m)
+	}
+}
+
+func TestResumeCooldownResponseIsPersistedAsProviderCooldown(t *testing.T) {
+	until := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Second)
+	var resumeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_, _ = w.Write([]byte(`{"orgId":"org-cooldown"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines":
+			_, _ = w.Write([]byte(`{"machines":[{"id":"m_cool","name":"cooldown-box","state":"suspended"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m_cool":
+			_, _ = w.Write([]byte(`{"id":"m_cool","name":"cooldown-box","state":"suspended"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_cool/resume":
+			resumeCalls.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"machine_cooldown","message":"maximum run cooldown","retryAfterSeconds":120,"cooldownUntil":"` + until.Format(time.RFC3339) + `"}}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	store := &memStore{}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.api.base = srv.URL + "/v1"
+	if err := e.Connect("Cooldown test", "cooldown-key"); err != nil {
+		t.Fatal(err)
+	}
+	mid := keyID("cooldown-key") + "/m_cool"
+	if err := e.QueueAction(mid, "Resume"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := e.Snapshot()
+		if len(s.Operations) > 0 && s.Operations[0].State == "COOLDOWN" {
+			m, _ := Find(s, mid)
+			if !m.CooldownUntil.Equal(until) {
+				t.Fatalf("machine cooldown expiry not persisted: got %v want %v", m.CooldownUntil, until)
+			}
+			if resumeCalls.Load() != 1 {
+				t.Fatalf("resume request count = %d, want 1", resumeCalls.Load())
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, _ := e.Snapshot()
+	t.Fatalf("resume cooldown was not surfaced: operations=%+v machines=%+v", s.Operations, s.Machines)
+}

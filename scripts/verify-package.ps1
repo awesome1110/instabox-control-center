@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
-$exe = Join-Path (Get-Location) 'dist\InstaBoxControlCenter_v0.7.0.exe'
+$exe = Join-Path (Get-Location) 'dist\InstaBoxControlCenter_v0.8.0.exe'
 if (!(Test-Path $exe)) { throw "Missing executable: $exe" }
 $bytes = [IO.File]::ReadAllBytes($exe)
 if ($bytes.Length -lt 1MB) { throw 'Executable is unexpectedly small.' }

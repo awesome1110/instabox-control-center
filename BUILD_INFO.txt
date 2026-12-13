@@ -1,12 +1,11 @@
 Product: InstaBox Control Center
-Version: 0.7.0 advanced monitoring and automation
+Version: 0.8.0 provider runtime cooldown manager
 Target: Windows 11 x64 (PE32+ GUI)
 Implementation: Go 1.23, native Win32/GDI frontend, Windows SQLite API
 Build mode: CGO_ENABLED=0, trimpath, stripped release
+Runtime cooldown: provider cooldownUntil plus machine_cooldown retryAfterSeconds/Retry-After; no fixed cooldown guesses
+Auto reconnect: one-shot, user-armed SSH attempt after provider cooldown; refreshes correct account SSH certificate; never calls resume API
 SSH: Direct account-scoped POST /v1/machines/{id}/connections; per-workspace Ed25519 key pair; provider user certificate; host CA trust; no CLI login or CLI dependency
-Automation: Persistent one-time/daily/weekly pause/resume schedules; IANA timezone; explicit DST and missed-run policy
+Automation: persistent one-time/daily/weekly pause/resume schedules; IANA timezone; explicit DST and missed-run policy
 Runtime: no Go runtime, Rust, Cargo, Visual Studio, C++ Build Tools, Python, Docker or DB server required to run
-
-Metrics: read-only GET /v1/machines/{id}/metrics with since timestamp; response is parsed flexibly
-Workspace usage: GET /v1/usage with per-account API key; machine/snapshot/storage limits
-Upgrade safety: one-time pre-v0.7.0 SQLite online backup on first launch if an existing DB is present
+Upgrade safety: one-time pre-v0.8.0 SQLite online backup on first launch if an existing DB is present

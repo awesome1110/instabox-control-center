@@ -1,18 +1,11 @@
 # Changelog
 
-## v0.7.0 — Advanced monitoring and automation
+## v0.8.0 — Provider runtime cooldown manager
 
-- Replaced the InstaBox CLI dependency for SSH alias generation and certificate refresh with the direct, account-scoped `POST /v1/machines/{id}/connections` API.
-- Creates one Ed25519 key pair per workspace and stores only file paths in application state.
-- Writes provider-issued SSH user certificates and managed host-CA trust entries; preserves unrelated OpenSSH config and known_hosts entries.
-- Refreshes certificates after verified resumes using the correct workspace API key.
-- Added persistent daily and weekly pause/resume schedules with IANA time-zone support.
-- Added a VPS Metrics page backed by read-only `GET /v1/machines/{id}/metrics` requests, with flexible numeric-field display for provider telemetry.
-- Added Workspace Usage page backed by `GET /v1/usage` for machine, snapshot and storage limits.
-- Explicit DST policy: choose the first occurrence on fall-back days; skip nonexistent local times during spring-forward gaps.
-- Missed schedule runs are skipped after the existing 30-second grace period; the next recurrence is calculated and persisted.
-- Added schedule time, time-zone and weekday inputs to the Scheduled Tasks page.
-- Added explicit warning that automation must not bypass provider idle suspension or maximum-runtime limits.
-
-## v0.5.1 baseline retained
-- Multi-account API clients, lifecycle operation queue, runtime accounting, SSH aliases, tray mode, notifications, backup/restore and native DPI-aware Win32 UI.
+- Added provider-reported `cooldownUntil` and optional maximum-run metadata parsing (top-level and nested runtime forms).
+- Added `machine_cooldown` API error parsing for provider expiry and retry-after fields.
+- Added persistent cooldown countdown state, start/end activity events and desktop notifications.
+- Blocked Resume API submissions while a provider-reported cooldown remains active.
+- Added one-shot per-machine auto-connect arming, including arming ahead of the next provider cooldown.
+- When an armed cooldown expires, refreshes the account-scoped SSH certificate and opens one `ssh <alias>` terminal attempt. No Resume API call, artificial activity, repeated polling loop or automatic re-arming is used.
+- Retained v0.7.0 multi-account, metrics, usage, SSH, runtime and schedule features.

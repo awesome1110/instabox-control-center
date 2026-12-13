@@ -1,4 +1,4 @@
-# SSH aliases — v0.7.0
+# SSH aliases — v0.8.0
 
 The Control Center generates standard Windows OpenSSH aliases using InstaBox's direct API. It does not invoke the InstaBox CLI and does not read or switch a global CLI login.
 
@@ -24,7 +24,7 @@ ssh myvps1
 
 ## Certificate renewal
 
-Certificates are refreshed directly through the selected workspace API key after a provider-verified resume. You can also select a machine and click **Refresh certificate**. No global CLI account is involved.
+Certificates are refreshed directly through the selected workspace API key after a provider-verified resume. You can also select a machine and click **Refresh certificate**. After a provider-enforced runtime cooldown, the optional one-shot auto-connect feature refreshes the certificate before opening one SSH terminal attempt. No global CLI account is involved. See [Runtime cooldown manager](COOLDOWN_MANAGER_GUIDE.md).
 
 ## Security
 

@@ -21,15 +21,18 @@ type API struct {
 }
 
 type RemoteMachine struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	State       string    `json:"state"`
-	OperationID string    `json:"operationId"`
-	OrgID       string    `json:"orgId"`
-	Region      string    `json:"region"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
-	Template    struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	State         string    `json:"state"`
+	OperationID   string    `json:"operationId"`
+	OrgID         string    `json:"orgId"`
+	Region        string    `json:"region"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+	CooldownUntil time.Time `json:"cooldownUntil"`
+	MaxRunMinutes int       `json:"maxRunMinutes"`
+	RunStartedAt  time.Time `json:"runStartedAt"`
+	Template      struct {
 		ID string `json:"id"`
 	} `json:"template"`
 	Spec struct {
@@ -39,9 +42,31 @@ type RemoteMachine struct {
 		RootDiskGiB       int `json:"rootDiskGiB"`
 	} `json:"spec"`
 	Runtime struct {
-		Ready              bool  `json:"ready"`
-		ProcessesPreserved *bool `json:"processesPreserved"`
+		Ready              bool      `json:"ready"`
+		ProcessesPreserved *bool     `json:"processesPreserved"`
+		CooldownUntil      time.Time `json:"cooldownUntil"`
+		MaxRunMinutes      int       `json:"maxRunMinutes"`
+		RunStartedAt       time.Time `json:"runStartedAt"`
 	} `json:"runtime"`
+}
+
+func (m RemoteMachine) ProviderCooldownUntil() time.Time {
+	if !m.CooldownUntil.IsZero() {
+		return m.CooldownUntil.UTC()
+	}
+	return m.Runtime.CooldownUntil.UTC()
+}
+func (m RemoteMachine) ProviderMaxRunMinutes() int {
+	if m.MaxRunMinutes > 0 {
+		return m.MaxRunMinutes
+	}
+	return m.Runtime.MaxRunMinutes
+}
+func (m RemoteMachine) ProviderRunStartedAt() time.Time {
+	if !m.RunStartedAt.IsZero() {
+		return m.RunStartedAt.UTC()
+	}
+	return m.Runtime.RunStartedAt.UTC()
 }
 
 type ProviderOperation struct {
@@ -85,6 +110,7 @@ type APIError struct {
 	RequiredScopes []string
 	Retryable      bool
 	RetryAfter     time.Duration
+	CooldownUntil  time.Time
 }
 
 func (e *APIError) Error() string {
@@ -162,15 +188,17 @@ func (a *API) requestWithClient(client *http.Client, key, method, path string, b
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		var payload struct {
 			Error struct {
-				Code              string   `json:"code"`
-				Message           string   `json:"message"`
-				Hint              string   `json:"hint"`
-				RequestID         string   `json:"requestId"`
-				OperationID       string   `json:"operationId"`
-				RequiredScopes    []string `json:"requiredScopes"`
-				Retryable         bool     `json:"retryable"`
-				RetryAfterSeconds float64  `json:"retryAfterSeconds"`
+				Code              string    `json:"code"`
+				Message           string    `json:"message"`
+				Hint              string    `json:"hint"`
+				RequestID         string    `json:"requestId"`
+				OperationID       string    `json:"operationId"`
+				RequiredScopes    []string  `json:"requiredScopes"`
+				Retryable         bool      `json:"retryable"`
+				RetryAfterSeconds float64   `json:"retryAfterSeconds"`
+				CooldownUntil     time.Time `json:"cooldownUntil"`
 			} `json:"error"`
+			CooldownUntil time.Time `json:"cooldownUntil"`
 		}
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		_ = json.Unmarshal(b, &payload)
@@ -185,7 +213,14 @@ func (a *API) requestWithClient(client *http.Client, key, method, path string, b
 				d = time.Until(t)
 			}
 		}
-		return &APIError{Status: res.StatusCode, Code: payload.Error.Code, Message: payload.Error.Message, Hint: payload.Error.Hint, RequestID: payload.Error.RequestID, OperationID: payload.Error.OperationID, RequiredScopes: payload.Error.RequiredScopes, Retryable: payload.Error.Retryable, RetryAfter: d}
+		cooldownUntil := payload.Error.CooldownUntil
+		if cooldownUntil.IsZero() {
+			cooldownUntil = payload.CooldownUntil
+		}
+		if cooldownUntil.IsZero() && d > 0 && payload.Error.Code == "machine_cooldown" {
+			cooldownUntil = time.Now().UTC().Add(d)
+		}
+		return &APIError{Status: res.StatusCode, Code: payload.Error.Code, Message: payload.Error.Message, Hint: payload.Error.Hint, RequestID: payload.Error.RequestID, OperationID: payload.Error.OperationID, RequiredScopes: payload.Error.RequiredScopes, Retryable: payload.Error.Retryable, RetryAfter: d, CooldownUntil: cooldownUntil.UTC()}
 	}
 	if out == nil || res.StatusCode == http.StatusNoContent {
 		return nil

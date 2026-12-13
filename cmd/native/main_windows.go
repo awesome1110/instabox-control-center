@@ -148,6 +148,7 @@ type UI struct {
 	uiMsg                                                       chan string
 	dc                                                          uintptr
 	appIcon                                                     uintptr
+	cooldownSSHBusy                                             map[string]bool
 	sshBusy                                                     bool
 	w, h                                                        int // logical 96-DPI units
 	dpi                                                         uint32
@@ -191,7 +192,7 @@ func main() {
 			startHidden = true
 		}
 	}
-	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 2), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute}
+	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute}
 	ui.loadUIScale()
 	if err = ui.run(); err != nil {
 		alert(0, err.Error())
@@ -304,7 +305,7 @@ func (a *UI) run() error {
 	if screenH > 0 && windowH > screenH*88/100 {
 		windowH = screenH * 88 / 100
 	}
-	h := call(u, "CreateWindowExW", 0, P(unsafe.Pointer(class)), W("InstaBox Control Center | Go 0.7.0"), 0x10CF0000, 0x80000000, 0x80000000, windowW, windowH, 0, 0, inst, 0)
+	h := call(u, "CreateWindowExW", 0, P(unsafe.Pointer(class)), W("InstaBox Control Center | Go 0.8.0"), 0x10CF0000, 0x80000000, 0x80000000, windowW, windowH, 0, 0, inst, 0)
 	if h == 0 {
 		return fmt.Errorf("window creation failed")
 	}
@@ -448,6 +449,18 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 						a.notice = "Workspace usage request failed: " + parts[3]
 					}
 				}
+			} else if strings.HasPrefix(msg, "COOLDOWN_SSH|") {
+				parts := strings.SplitN(msg, "|", 4)
+				if len(parts) == 4 {
+					delete(a.cooldownSSHBusy, parts[1])
+					if parts[2] == "OK" {
+						a.notice = "Cooldown ended. Refreshed SSH certificate and opened one connection attempt: " + parts[3]
+						a.notify("SSH reconnect launched", parts[3])
+					} else {
+						a.notice = "Cooldown ended, but automatic SSH reconnect failed: " + parts[3]
+						a.notify("SSH reconnect needs attention", parts[3])
+					}
+				}
 			} else {
 				a.notice = msg
 				a.connecting = false
@@ -463,6 +476,7 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 			}
 		default:
 		}
+		a.processCooldownReady()
 		state, _ := a.e.Snapshot()
 		for _, op := range state.Operations {
 			old, seen := a.lastOpStates[op.ID]
@@ -742,10 +756,13 @@ func displayMachineStatus(m core.Machine) string {
 	if m.Uncertain {
 		return "STALE / " + m.State
 	}
+	if m.CooldownUntil.After(time.Now()) {
+		return "COOLDOWN · " + core.CooldownRemaining(time.Until(m.CooldownUntil))
+	}
 	return m.State
 }
 func (a *UI) color(m core.Machine) uint32 {
-	if m.Uncertain {
+	if m.Uncertain || m.CooldownUntil.After(time.Now()) {
 		return a.palette.amber
 	}
 	switch m.State {
@@ -786,7 +803,7 @@ func (a *UI) render() {
 		name  string
 		glyph rune
 	}
-	pages := []navItem{{"Overview", 0xE80F}, {"VPS management", 0xE964}, {"SSH aliases", 0xE756}, {"VPS details", 0xE8A5}, {"Accounts", 0xE77B}, {"Scheduled tasks", 0xE787}, {"Operation queue", 0xE823}, {"Activity history", 0xE81C}, {"Runtime reports", 0xE9D2}, {"VPS metrics", 0xE9D2}, {"Workspace usage", 0xE9D2}, {"Settings", 0xE713}}
+	pages := []navItem{{"Overview", 0xE80F}, {"VPS management", 0xE964}, {"SSH aliases", 0xE756}, {"VPS details", 0xE8A5}, {"Accounts", 0xE77B}, {"Scheduled tasks", 0xE787}, {"Operation queue", 0xE823}, {"Activity history", 0xE81C}, {"Runtime reports", 0xE9D2}, {"Runtime & cooldown", 0xE787}, {"VPS metrics", 0xE9D2}, {"Workspace usage", 0xE9D2}, {"Settings", 0xE713}}
 	for i, item := range pages {
 		v := item.name
 		y := 112 + i*39
@@ -851,6 +868,8 @@ func (a *UI) render() {
 		a.events(s, x, 155, ww)
 	case "Runtime reports":
 		a.reports(s, x, 155, ww)
+	case "Runtime & cooldown":
+		a.cooldownManager(s, x, 155, ww)
 	case "VPS metrics":
 		a.metrics(s, x, 155, ww)
 	case "Workspace usage":
@@ -894,6 +913,8 @@ func pageGlyph(page string) rune {
 		return 0xE81C
 	case "Runtime reports":
 		return 0xE9D2
+	case "Runtime & cooldown":
+		return 0xE787
 	case "VPS metrics":
 		return 0xE9D2
 	case "Workspace usage":
@@ -1504,6 +1525,147 @@ func (a *UI) workspaceUsage(s core.State, x, y, w int) {
 				}
 			}
 		}
+	}
+}
+
+func (a *UI) processCooldownReady() {
+	for _, m := range a.e.PendingCooldownNotifications() {
+		title := "InstaBox cooldown complete"
+		message := "Provider cooldown ended. Normal connection attempts may now be retried."
+		if m.CooldownUntil.After(time.Now().UTC()) {
+			title = "InstaBox runtime cooldown started"
+			message = "Provider cooldown active · " + core.CooldownRemaining(time.Until(m.CooldownUntil)) + " remaining."
+		}
+		a.notice = m.Name + ": " + message
+		a.notify(title, m.Name+" · "+message)
+		_ = a.e.MarkCooldownNotificationDelivered(m.ID)
+	}
+	for _, m := range a.e.PendingSSHReconnects() {
+		if a.cooldownSSHBusy[m.ID] {
+			continue
+		}
+		a.cooldownSSHBusy[m.ID] = true
+		mid, alias := m.ID, m.SSHAlias
+		go func() {
+			var launchErr error
+			if strings.TrimSpace(alias) == "" {
+				launchErr = fmt.Errorf("SSH alias is no longer configured")
+			} else if _, err := exec.LookPath("ssh"); err != nil {
+				launchErr = fmt.Errorf("Windows OpenSSH Client is not installed")
+			} else {
+				// Refresh the account-scoped short-lived certificate first, then
+				// make exactly one SSH connection attempt. No resume API call is sent.
+				launchErr = a.e.RefreshSSHCertificate(mid)
+				if launchErr == nil {
+					launchErr = exec.Command("cmd.exe", "/c", "start", "", "ssh", alias).Start()
+				}
+			}
+			success := launchErr == nil
+			detail := "ssh " + alias
+			status := "OK"
+			if launchErr != nil {
+				status = "ERR"
+				detail = launchErr.Error()
+			}
+			_ = a.e.MarkSSHReconnectLaunched(mid, success, detail)
+			msg := "COOLDOWN_SSH|" + mid + "|" + status + "|" + detail
+			select {
+			case a.uiMsg <- msg:
+			default:
+			}
+		}()
+	}
+}
+
+func (a *UI) cooldownManager(s core.State, x, y, w int) {
+	p := a.palette
+	a.panel(x, y, w, 105)
+	a.glyph(x+15, y+22, 30, 0xE787, p.accent)
+	a.text(x+57, y+9, w-72, 26, 18, true, p.fg, "Provider runtime cooldowns")
+	a.text(x+57, y+39, w-72, 56, 12, false, p.muted, "Cooldown expiry comes from InstaBox (cooldownUntil or a machine_cooldown retry-after response). The 120-minute figure is an initial Free-plan run cap, not a fixed timer; provider limits can grow with actual use up to 480 minutes.")
+	y += 117
+	a.roundBox(x, y, w, 57, 8, p.panel, p.edge)
+	a.glyph(x+13, y+14, 22, 0xE946, p.amber)
+	a.text(x+44, y+5, w-56, 48, 11, false, p.amber, "Compliance: no automatic resume API calls or repeated pause/resume cycles are issued to reset max runtime. Auto-connect is a one-shot SSH connection requested by you and launched only after the provider-reported cooldown ends.")
+	y += 69
+	var machines []core.Machine
+	for _, m := range s.Machines {
+		if !m.Demo {
+			machines = append(machines, m)
+		}
+	}
+	if len(machines) == 0 {
+		a.panel(x, y, w, 94)
+		a.text(x+14, y+12, w-28, 25, 16, true, p.fg, "No connected VPS machines")
+		a.text(x+14, y+42, w-28, 40, 12, false, p.muted, "Connect an InstaBox workspace to monitor provider runtime cooldowns.")
+		return
+	}
+	start := min(a.scroll/116, max(0, len(machines)-1))
+	for _, m := range machines[start:] {
+		if y+110 > a.h-34 {
+			break
+		}
+		active := m.CooldownUntil.After(time.Now().UTC())
+		cardH := 116
+		a.panel(x, y, w, cardH)
+		a.text(x+13, y+5, w/3, 25, 15, true, p.fg, m.Name)
+		a.text(x+w/3, y+5, w/3, 25, 11, false, p.muted, core.AccountName(s, m.Account)+" · "+m.State)
+		if m.MaxRunMinutes > 0 {
+			a.text(x+13, y+32, w-26, 20, 11, false, p.muted, fmt.Sprintf("Provider-reported max run: %d minutes", m.MaxRunMinutes))
+		} else {
+			a.text(x+13, y+32, w-26, 20, 11, false, p.muted, "Provider max-run allowance: not exposed in the current inventory response")
+		}
+		if active {
+			line := "COOLDOWN ACTIVE · " + core.CooldownRemaining(time.Until(m.CooldownUntil)) + " remaining · Ends " + m.CooldownUntil.Local().Format("15:04:05 MST")
+			a.text(x+13, y+54, w-26, 22, 12, true, p.amber, line)
+		} else if !m.CooldownUntil.IsZero() {
+			a.text(x+13, y+56, w-26, 21, 12, true, p.green, "Cooldown ended · "+m.CooldownUntil.Local().Format("15:04:05 MST"))
+		} else {
+			a.text(x+13, y+57, w-26, 20, 11, false, p.muted, "No active provider cooldown reported for this VPS.")
+		}
+		if m.AutoReconnectSSH {
+			a.button(x+w-202, y+78, 188, 29, "Cancel auto-connect", false, func() {
+				a.result(a.e.SetAutoReconnectSSH(m.ID, false), "Queued/armed one-shot SSH reconnect cancelled")
+			})
+		} else if m.SSHAlias != "" && active {
+			a.button(x+w-230, y+78, 216, 29, "Auto-connect SSH when ready", true, func() {
+				a.ask("Queue one SSH connection attempt for "+m.Name+" after the provider-reported cooldown expires? The app will wait for cooldownUntil, refresh this workspace's SSH certificate and open ssh "+m.SSHAlias+" once. It will not call the resume API or retry in a loop.", func() {
+					a.result(a.e.SetAutoReconnectSSH(m.ID, true), "One-shot SSH reconnect queued until cooldown ends")
+				})
+			})
+		} else if m.SSHAlias != "" && !active {
+			if !m.CooldownUntil.IsZero() {
+				a.button(x+w-170, y+78, 156, 29, "Open SSH terminal", false, func() {
+					if _, err := exec.LookPath("ssh"); err != nil {
+						a.notice = "Windows OpenSSH Client is not installed"
+						return
+					}
+					if err := exec.Command("cmd.exe", "/c", "start", "", "ssh", m.SSHAlias).Start(); err != nil {
+						a.notice = err.Error()
+					} else {
+						a.notice = "Opened ssh " + m.SSHAlias
+					}
+				})
+			}
+			armX := x + w - 390
+			if !m.CooldownUntil.IsZero() {
+				armX = x + w - 390
+			} else {
+				armX = x + w - 230
+			}
+			armW := 216
+			if !m.CooldownUntil.IsZero() {
+				armW = 208
+			}
+			a.button(armX, y+78, armW, 29, "Arm next cooldown", false, func() {
+				a.ask("Arm one SSH connection attempt for "+m.Name+" after its next provider-enforced maximum-runtime cooldown? The app will wait for the provider's cooldownUntil, then refresh the certificate and open ssh "+m.SSHAlias+" once. It will not call the resume API or retry in a loop.", func() {
+					a.result(a.e.SetAutoReconnectSSH(m.ID, true), "One-shot SSH auto-connect armed for the next provider cooldown")
+				})
+			})
+		} else {
+			a.text(x+13, y+79, w-26, 24, 11, false, p.muted, "Create an SSH alias to enable one-shot automatic reconnect after cooldown.")
+		}
+		y += cardH + 10
 	}
 }
 

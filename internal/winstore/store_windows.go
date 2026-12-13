@@ -58,16 +58,16 @@ func Open() (*Store, error) {
 		s.Close()
 		return nil, err
 	}
-	// Preserve the working v0.6 database before the first v0.7 state write.
+	// Preserve the working v0.7 database before the first v0.8 state write.
 	// This is a one-time online SQLite backup; it never copies API keys because
 	// credentials are stored separately in Windows Credential Manager.
-	marker := filepath.Join(dir, "v0.7.0-first-run-backup.done")
+	marker := filepath.Join(dir, "v0.8.0-first-run-backup.done")
 	if existingDatabase {
 		if _, markerErr := os.Stat(marker); os.IsNotExist(markerErr) {
-			backupPath := filepath.Join(dir, "pre-v0.7.0-"+time.Now().Format("20060102-150405")+".sqlite3")
+			backupPath := filepath.Join(dir, "pre-v0.8.0-"+time.Now().Format("20060102-150405")+".sqlite3")
 			if err := s.Backup(backupPath); err != nil {
 				s.Close()
-				return nil, fmt.Errorf("could not create automatic pre-v0.7.0 database backup: %w", err)
+				return nil, fmt.Errorf("could not create automatic pre-v0.8.0 database backup: %w", err)
 			}
 			if err := os.WriteFile(marker, []byte(backupPath+"\n"), 0600); err != nil {
 				s.Close()

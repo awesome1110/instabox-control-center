@@ -21,7 +21,7 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "0.7.0"
+const Version = "0.8.0"
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string
@@ -34,6 +34,12 @@ type Machine struct {
 	VCPUs, MemoryMiB, DiskGiB                                      int
 	RuntimeReady                                                   bool
 	CreatedAt, LastStateChange, LastStartedAt, LastPausedAt        time.Time
+	CooldownUntil, CooldownNotifiedAt                              time.Time
+	RunStartedAt                                                   time.Time
+	MaxRunMinutes                                                  int
+	CooldownReason                                                 string
+	CooldownNotificationPending                                    bool
+	AutoReconnectSSH, SSHReconnectReady                            bool
 	Demo                                                           bool
 	Seen                                                           time.Time
 	Sessions                                                       []Session
@@ -657,6 +663,11 @@ func (e *Engine) QueueAction(mid, action string) error {
 			e.mu.Unlock()
 			return fmt.Errorf("resume requires a freshly verified PAUSED VPS")
 		}
+		if m.CooldownUntil.After(time.Now().UTC()) {
+			remaining := time.Until(m.CooldownUntil)
+			e.mu.Unlock()
+			return fmt.Errorf("InstaBox maximum-runtime cooldown is active for another %s (until %s)", CooldownRemaining(remaining), m.CooldownUntil.Local().Format("15:04:05 MST"))
+		}
 	default:
 		e.mu.Unlock()
 		return fmt.Errorf("unsupported lifecycle action")
@@ -780,6 +791,26 @@ func (e *Engine) credentialForSubmission(accountID string) (string, error) {
 	return key, nil
 }
 
+func (e *Engine) finishCooldownOperation(opID, machineID string, ae *APIError) {
+	if ae == nil {
+		return
+	}
+	until := ae.CooldownUntil
+	if until.IsZero() && ae.RetryAfter > 0 {
+		until = time.Now().UTC().Add(ae.RetryAfter)
+	}
+	if !until.IsZero() {
+		_ = e.recordCooldown(machineID, until, "Provider maximum-runtime cooldown")
+	}
+	message := "Provider maximum-runtime cooldown is active"
+	if !until.IsZero() {
+		message += " until " + until.Local().Format("2006-01-02 15:04:05 MST")
+	} else if ae.RetryAfter > 0 {
+		message += " for " + CooldownRemaining(ae.RetryAfter)
+	}
+	e.finishOperation(opID, "COOLDOWN", message, nil)
+}
+
 func (e *Engine) executeOperationBody(opID, key string) {
 	defer func() {
 		e.mu.Lock()
@@ -815,7 +846,11 @@ func (e *Engine) executeOperationBody(opID, key string) {
 		_ = e.setOperation(opID, "VALIDATING", "", "")
 		current, err := e.api.Machine(key, op.ProviderMachineID)
 		if err != nil {
-			e.finishOperation(opID, "FAILED", err.Error(), nil)
+			if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" && op.Action == "Resume" {
+				e.finishCooldownOperation(opID, op.MachineID, ae)
+			} else {
+				e.finishOperation(opID, "FAILED", err.Error(), nil)
+			}
 			return
 		}
 		currentState := Normalize(current.State)
@@ -842,7 +877,10 @@ func (e *Engine) executeOperationBody(opID, key string) {
 		}
 		providerOp, err := e.api.SubmitLifecycle(key, op.ProviderMachineID, op.Action, op.IdempotencyKey)
 		if err != nil {
-			if ae, ok := err.(*APIError); ok && ae.Code == "operation_conflict" && ae.OperationID != "" {
+			if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" && op.Action == "Resume" {
+				e.finishCooldownOperation(opID, op.MachineID, ae)
+				return
+			} else if ae, ok := err.(*APIError); ok && ae.Code == "operation_conflict" && ae.OperationID != "" {
 				op.ProviderID = ae.OperationID
 				_ = e.setOperation(opID, "WAITING_FOR_PROVIDER", op.ProviderID, "Provider reported an existing operation; tracking it before verifying the requested target state.")
 			} else if strings.Contains(strings.ToLower(err.Error()), "outcome may be unknown") || strings.Contains(strings.ToLower(err.Error()), "accepted request but returned an invalid operation identity") {
@@ -1139,6 +1177,149 @@ func (e *Engine) Cancel(tid string) error {
 	})
 }
 
+// CooldownRemaining formats a non-negative provider cooldown duration.
+func CooldownRemaining(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	seconds := int64((d + time.Second - 1) / time.Second)
+	h := seconds / 3600
+	m := (seconds % 3600) / 60
+	s := seconds % 60
+	if h > 0 {
+		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+// SetAutoReconnectSSH queues one user-requested SSH connection for the moment
+// the provider-reported maximum-runtime cooldown expires. It does not submit a
+// resume operation or generate artificial activity.
+func (e *Engine) SetAutoReconnectSSH(mid string, enabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		m := &s.Machines[i]
+		if m.Demo {
+			return fmt.Errorf("automatic SSH reconnect is available only for real InstaBox machines")
+		}
+		if !enabled {
+			m.AutoReconnectSSH = false
+			m.SSHReconnectReady = false
+			addEvent(s, m.Name, "Cooldown reconnect", "CANCELLED BY USER", time.Now().UTC())
+			return nil
+		}
+		if m.SSHAlias == "" {
+			return fmt.Errorf("create an SSH alias before enabling automatic reconnect")
+		}
+		ai := accountIndex(s, m.Account)
+		if ai < 0 || !s.Accounts[ai].Enabled || e.keys[m.Account] == "" {
+			return fmt.Errorf("reconnect the owning workspace before enabling automatic SSH reconnect")
+		}
+		m.AutoReconnectSSH = true
+		m.SSHReconnectReady = false
+		result := "ONE-SHOT SSH AUTO-CONNECT ARMED FOR THE NEXT PROVIDER-ENFORCED COOLDOWN"
+		if m.CooldownUntil.After(time.Now().UTC()) {
+			result = "ONE-SHOT SSH CONNECTION QUEUED UNTIL PROVIDER COOLDOWN ENDS"
+		}
+		addEvent(s, m.Name, "Cooldown reconnect", result, time.Now().UTC())
+		return nil
+	})
+}
+
+// PendingSSHReconnects returns one-shot SSH launch requests made ready by the
+// provider cooldown timer. The caller must mark each attempt as launched or failed.
+func (e *Engine) PendingSSHReconnects() []Machine {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []Machine
+	for _, m := range e.st.Machines {
+		if m.SSHReconnectReady {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (e *Engine) MarkSSHReconnectLaunched(mid string, success bool, detail string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		m := &s.Machines[i]
+		if !m.SSHReconnectReady {
+			return nil
+		}
+		m.SSHReconnectReady = false
+		result := "SSH terminal launch failed"
+		if success {
+			result = "ONE-SHOT SSH TERMINAL LAUNCHED AFTER PROVIDER COOLDOWN"
+		}
+		if detail != "" {
+			result += " · " + detail
+		}
+		addEvent(s, m.Name, "Cooldown reconnect", result, time.Now().UTC())
+		return nil
+	})
+}
+
+func (e *Engine) PendingCooldownNotifications() []Machine {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []Machine
+	for _, m := range e.st.Machines {
+		if m.CooldownNotificationPending {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (e *Engine) MarkCooldownNotificationDelivered(mid string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		s.Machines[i].CooldownNotificationPending = false
+		return nil
+	})
+}
+
+func (e *Engine) recordCooldown(mid string, until time.Time, reason string) error {
+	if until.IsZero() {
+		return fmt.Errorf("provider did not return a cooldown expiry or retry-after value")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		m := &s.Machines[i]
+		until = until.UTC()
+		if !m.CooldownUntil.Equal(until) {
+			m.CooldownNotifiedAt = time.Time{}
+			m.CooldownNotificationPending = until.After(time.Now().UTC())
+			m.SSHReconnectReady = false
+		}
+		m.CooldownUntil = until
+		m.CooldownReason = reason
+		addEvent(s, m.Name, "Runtime cooldown", "PROVIDER COOLDOWN UNTIL "+until.Local().Format("2006-01-02 15:04:05 MST"), time.Now().UTC())
+		return nil
+	})
+}
+
 // SetSSHAlias persists the user's friendly OpenSSH host alias for a provider-backed VPS.
 func (e *Engine) SetSSHAlias(mid, alias string) error {
 	if alias != "" {
@@ -1157,6 +1338,10 @@ func (e *Engine) SetSSHAlias(mid, alias string) error {
 			return fmt.Errorf("SSH aliases are available only for real InstaBox machines")
 		}
 		s.Machines[idx].SSHAlias = alias
+		if alias == "" {
+			s.Machines[idx].AutoReconnectSSH = false
+			s.Machines[idx].SSHReconnectReady = false
+		}
 		addEvent(s, s.Machines[idx].Name, "SSH alias", func() string {
 			if alias == "" {
 				return "SSH alias removed"
@@ -1403,6 +1588,15 @@ func (e *Engine) RefreshSSHCertificate(mid string) error {
 	}
 	conn, err := e.api.CreateSSHConnection(key, m.ProviderID, strings.TrimSpace(string(pub)), id())
 	if err != nil {
+		if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" {
+			until := ae.CooldownUntil
+			if until.IsZero() && ae.RetryAfter > 0 {
+				until = time.Now().UTC().Add(ae.RetryAfter)
+			}
+			if !until.IsZero() {
+				_ = e.recordCooldown(mid, until, "Provider maximum-runtime cooldown")
+			}
+		}
 		return err
 	}
 	certPath := m.SSHCertificatePath
@@ -1853,6 +2047,25 @@ func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
 		m.VCPUs, m.MemoryMiB = r.Spec.VCPUs, r.Spec.MemMiB
 		m.DiskGiB, m.OperationID, m.RuntimeReady = r.Spec.PersistentDiskGiB+r.Spec.RootDiskGiB, r.OperationID, r.Runtime.Ready
 		m.ProviderState = r.State
+		if cooldown := r.ProviderCooldownUntil(); !cooldown.IsZero() {
+			cooldown = cooldown.UTC()
+			if !m.CooldownUntil.Equal(cooldown) {
+				m.CooldownNotifiedAt = time.Time{}
+				m.CooldownNotificationPending = cooldown.After(now)
+				m.SSHReconnectReady = false
+				if cooldown.After(now) {
+					addEvent(s, m.Name, "Runtime cooldown", "PROVIDER MAXIMUM-RUNTIME COOLDOWN STARTED · UNTIL "+cooldown.Local().Format("2006-01-02 15:04:05 MST"), now)
+				}
+			}
+			m.CooldownUntil = cooldown
+			m.CooldownReason = "Provider-reported maximum-runtime cooldown"
+		}
+		if minutes := r.ProviderMaxRunMinutes(); minutes > 0 {
+			m.MaxRunMinutes = minutes
+		}
+		if started := r.ProviderRunStartedAt(); !started.IsZero() {
+			m.RunStartedAt = started.UTC()
+		}
 		if m.CreatedAt.IsZero() {
 			m.CreatedAt = r.CreatedAt
 		}
@@ -1982,15 +2195,34 @@ func (e *Engine) Tick(now time.Time) {
 			due = true
 		}
 	}
+	cooldownDue := false
+	for _, m := range e.st.Machines {
+		if !m.CooldownUntil.IsZero() && !now.Before(m.CooldownUntil) && m.CooldownNotifiedAt.IsZero() {
+			cooldownDue = true
+		}
+	}
 	for _, t := range e.st.Tasks {
 		if t.Enabled && !now.Before(t.At) {
 			due = true
 		}
 	}
+	if cooldownDue {
+		due = true
+	}
 	if due {
 		_ = e.change(func(s *State) error {
 			for i := range s.Machines {
 				m := &s.Machines[i]
+				if !m.CooldownUntil.IsZero() && !now.Before(m.CooldownUntil) && m.CooldownNotifiedAt.IsZero() {
+					m.CooldownNotifiedAt = now.UTC()
+					m.CooldownNotificationPending = true
+					addEvent(s, m.Name, "Runtime cooldown", "PROVIDER COOLDOWN ENDED · NORMAL CONNECTIONS MAY BE RETRIED", now)
+					if m.AutoReconnectSSH && m.SSHAlias != "" {
+						m.AutoReconnectSSH = false
+						m.SSHReconnectReady = true
+						addEvent(s, m.Name, "Cooldown reconnect", "ONE-SHOT SSH CONNECTION READY", now)
+					}
+				}
 				if m.Demo && now.Sub(m.Seen) >= time.Duration(s.Poll)*time.Second {
 					if ai := accountIndex(s, m.Account); ai >= 0 && s.Accounts[ai].Enabled {
 						Observe(m, m.State, now)
