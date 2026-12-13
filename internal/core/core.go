@@ -1,0 +1,2244 @@
+package core
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	_ "time/tzdata"
+
+	"instabox.local/controlcenter/internal/sshconfig"
+)
+
+const Version = "0.7.0"
+
+type Machine struct {
+	ID, ProviderID, Account, Name, Template, Region, State, Health string
+	OperationID, ProviderState                                     string
+	SSHAlias                                                       string
+	SSHPrivateKeyPath, SSHCertificatePath, SSHKnownHostsPath       string
+	SSHHost, SSHUsername                                           string
+	SSHPort                                                        int
+	SSHCertificateExpiresAt                                        time.Time
+	VCPUs, MemoryMiB, DiskGiB                                      int
+	RuntimeReady                                                   bool
+	CreatedAt, LastStateChange, LastStartedAt, LastPausedAt        time.Time
+	Demo                                                           bool
+	Seen                                                           time.Time
+	Sessions                                                       []Session
+	Uncertain                                                      bool
+}
+type Session struct {
+	Start, End time.Time
+	Source     string
+	Confidence string
+}
+type Account struct {
+	ID, Name, Workspace, Health string
+	Demo                        bool
+	Enabled                     bool
+	Next                        time.Time
+	LastSync                    time.Time
+	Failures                    int
+}
+type Event struct {
+	At                      time.Time
+	Machine, Action, Result string
+}
+type Operation struct {
+	ID, AccountID, MachineID, ProviderMachineID      string
+	Action, State, ProviderID, IdempotencyKey, Error string
+	CreatedAt, UpdatedAt                             time.Time
+}
+type Task struct {
+	ID, Machine, Action string
+	At                  time.Time // next scheduled instant (UTC)
+	Enabled             bool
+	Demo                bool
+	Recurrence          string         `json:"recurrence,omitempty"` // ONCE, DAILY, WEEKLY
+	TimeZone            string         `json:"timeZone,omitempty"`
+	LocalTime           string         `json:"localTime,omitempty"` // HH:MM in TimeZone
+	Weekdays            []time.Weekday `json:"weekdays,omitempty"`
+	Runs                int            `json:"runs,omitempty"`
+	LastRunAt           time.Time      `json:"lastRunAt,omitempty"`
+}
+type State struct {
+	Machines   []Machine
+	Accounts   []Account
+	Events     []Event
+	Operations []Operation
+	Tasks      []Task
+	Light      bool
+	Poll       int
+}
+type Store interface {
+	Load() (State, error)
+	Save(State) error
+	Close() error
+}
+type CredentialStore interface {
+	SaveCredential(accountID, secret string) error
+	LoadCredential(accountID string) (string, error)
+	DeleteCredential(accountID string) error
+}
+
+type Engine struct {
+	mu             sync.Mutex
+	st             State
+	store          Store
+	keys           map[string]string
+	api            *API
+	err            string
+	busy           map[string]bool
+	machineBusy    map[string]bool
+	operationSem   map[string]chan struct{}
+	sshRefreshBusy map[string]bool
+	runtimeBase    map[string]time.Duration
+	runtimeAnchor  map[string]time.Time
+	stop           chan struct{}
+	wg             sync.WaitGroup
+	closed         bool
+}
+
+func id() string {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		panic(e)
+	}
+	return hex.EncodeToString(b[:])
+}
+func keyID(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return "acct-" + hex.EncodeToString(h[:12])
+}
+
+func Seed(now time.Time) State {
+	s := State{Poll: 15}
+	for i, a := range []string{"Engineering", "Research lab", "QA workspace"} {
+		aid := fmt.Sprintf("demo-%d", i)
+		s.Accounts = append(s.Accounts, Account{ID: aid, Name: a, Demo: true, Enabled: true, Health: "Demo"})
+		for j := 0; j < 4; j++ {
+			name := fmt.Sprintf("%s-%02d", []string{"build", "agent", "test"}[i], j+1)
+			status := []string{"RUNNING", "RUNNING", "PAUSED", "STOPPED"}[j]
+			m := Machine{ID: aid + "/" + name, ProviderID: name, Account: aid, Name: name, Region: []string{"US East", "Europe", "Asia Pacific"}[i], State: status, Health: "Demo", Demo: true, Seen: now}
+			if status == "RUNNING" {
+				m.Sessions = []Session{{Start: now.Add(-time.Duration(45+i*50+j*25) * time.Minute), End: now, Source: "demo", Confidence: "SIMULATED"}}
+			}
+			s.Machines = append(s.Machines, m)
+		}
+	}
+	return s
+}
+
+// purgeDemoState removes synthetic records created by early preview builds.
+// It deliberately preserves all provider-backed accounts, machines and history.
+func purgeDemoState(s *State) (map[string]bool, map[string]bool) {
+	demoAccounts := map[string]bool{}
+	demoMachines := map[string]bool{}
+	for _, a := range s.Accounts {
+		if a.Demo {
+			demoAccounts[a.ID] = true
+		}
+	}
+	for _, m := range s.Machines {
+		if m.Demo || demoAccounts[m.Account] {
+			demoMachines[m.ID] = true
+		}
+	}
+	accounts := s.Accounts[:0]
+	for _, a := range s.Accounts {
+		if !a.Demo && !demoAccounts[a.ID] {
+			accounts = append(accounts, a)
+		}
+	}
+	s.Accounts = accounts
+	machines := s.Machines[:0]
+	for _, m := range s.Machines {
+		if !m.Demo && !demoAccounts[m.Account] {
+			machines = append(machines, m)
+		}
+	}
+	s.Machines = machines
+	tasks := s.Tasks[:0]
+	for _, t := range s.Tasks {
+		if !t.Demo && !demoMachines[t.Machine] {
+			tasks = append(tasks, t)
+		}
+	}
+	s.Tasks = tasks
+	operations := s.Operations[:0]
+	for _, op := range s.Operations {
+		if !demoAccounts[op.AccountID] && !demoMachines[op.MachineID] {
+			operations = append(operations, op)
+		}
+	}
+	s.Operations = operations
+	events := s.Events[:0]
+	for _, ev := range s.Events {
+		if !strings.Contains(strings.ToUpper(ev.Result), "DEMO VERIFIED") && !strings.Contains(strings.ToUpper(ev.Result), "SIMULATED") {
+			events = append(events, ev)
+		}
+	}
+	s.Events = events
+	return demoAccounts, demoMachines
+}
+
+func New(store Store) (*Engine, error) {
+	s, err := store.Load()
+	if err != nil {
+		return nil, err
+	}
+	fresh := s.Poll == 0 && len(s.Accounts) == 0 && len(s.Machines) == 0
+	if s.Poll == 0 {
+		// A new installation starts empty. Real VPS inventory is populated only
+		// after the user connects an InstaBox workspace and the API returns it.
+		s.Poll = 15
+	}
+	// v0.3/v0.4 preview builds persisted synthetic demo workspaces and VPSs.
+	// Remove those records during upgrade so they can never be mistaken for
+	// provider inventory. Preserve all non-demo account and machine history.
+	demoAccounts, _ := purgeDemoState(&s)
+	now := time.Now().UTC()
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		m.Uncertain = !fresh
+		if !m.Demo {
+			m.Health = "Reconnect required"
+		}
+	}
+	for i := range s.Accounts {
+		if !s.Accounts[i].Demo {
+			s.Accounts[i].Health = "Reconnect required"
+		}
+	}
+	e := &Engine{st: s, store: store, keys: map[string]string{}, api: NewAPI(), busy: map[string]bool{}, machineBusy: map[string]bool{}, operationSem: map[string]chan struct{}{}, sshRefreshBusy: map[string]bool{}, runtimeBase: map[string]time.Duration{}, runtimeAnchor: map[string]time.Time{}, stop: make(chan struct{})}
+	if cs, ok := store.(CredentialStore); ok {
+		// Remove any credential references left by the old synthetic demo accounts.
+		for aid := range demoAccounts {
+			_ = cs.DeleteCredential(aid)
+		}
+		for _, a := range s.Accounts {
+			if a.Demo {
+				continue
+			}
+			key, loadErr := cs.LoadCredential(a.ID)
+			if loadErr == nil && key != "" {
+				e.keys[a.ID] = key
+				for i := range e.st.Accounts {
+					if e.st.Accounts[i].ID == a.ID {
+						e.st.Accounts[i].Health = "Reconnecting"
+						e.st.Accounts[i].Next = now
+					}
+				}
+			}
+		}
+	}
+	// Backfill task mode for v0.3 JSON records, which did not persist the Demo flag.
+	for i := range e.st.Tasks {
+		if m, ok := Find(e.st, e.st.Tasks[i].Machine); ok && m.Demo {
+			e.st.Tasks[i].Demo = true
+		}
+	}
+	for i := range e.st.Operations {
+		op := &e.st.Operations[i]
+		if activeOperation(op.State) {
+			op.State = "INTERRUPTED"
+			op.Error = "Application restarted while operation was in progress; reconcile before retrying."
+			op.UpdatedAt = now
+		}
+	}
+	for i := range e.st.Machines {
+		e.resetRuntimeAnchorLocked(e.st.Machines[i].ID, now)
+	}
+	if err = store.Save(e.st); err != nil {
+		return nil, err
+	}
+	e.wg.Add(1)
+	go e.loop()
+	return e, nil
+}
+
+func (e *Engine) loop() {
+	defer e.wg.Done()
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-e.stop:
+			return
+		case now := <-t.C:
+			e.Tick(now.UTC())
+		}
+	}
+}
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if !e.closed {
+		e.closed = true
+		close(e.stop)
+	}
+	e.mu.Unlock()
+	e.wg.Wait()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.store.Close()
+}
+func clone(s State) State {
+	n := s
+	n.Accounts = append([]Account(nil), s.Accounts...)
+	n.Machines = append([]Machine(nil), s.Machines...)
+	for i := range n.Machines {
+		n.Machines[i].Sessions = append([]Session(nil), s.Machines[i].Sessions...)
+	}
+	n.Events = append([]Event(nil), s.Events...)
+	n.Operations = append([]Operation(nil), s.Operations...)
+	n.Tasks = append([]Task(nil), s.Tasks...)
+	return n
+}
+func (e *Engine) Snapshot() (State, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return clone(e.st), e.err
+}
+
+// change is called with e.mu held. The in-memory state is committed only after persistence succeeds.
+func (e *Engine) change(f func(*State) error) error {
+	n := clone(e.st)
+	if err := f(&n); err != nil {
+		return err
+	}
+	if err := e.store.Save(n); err != nil {
+		e.err = "Persistence failed; changes not committed: " + err.Error()
+		return err
+	}
+	e.st = n
+	e.err = ""
+	return nil
+}
+func addEvent(s *State, m, a, r string, now time.Time) {
+	s.Events = append([]Event{{At: now, Machine: m, Action: a, Result: r}}, s.Events...)
+	if len(s.Events) > 5000 {
+		s.Events = s.Events[:5000]
+	}
+}
+
+func Observe(m *Machine, state string, now time.Time) {
+	if !m.Seen.IsZero() && !now.After(m.Seen) {
+		return
+	}
+	continuous := !m.Uncertain && m.State == "RUNNING" && now.Sub(m.Seen) <= 45*time.Second && len(m.Sessions) > 0
+	if state == "RUNNING" {
+		if continuous {
+			m.Sessions[len(m.Sessions)-1].End = now
+		} else {
+			confidence := "OBSERVATION_BOUNDED"
+			if !m.Seen.IsZero() && (m.Uncertain || now.Sub(m.Seen) > 45*time.Second) {
+				confidence = "GAP_UNCERTAIN"
+			}
+			m.Sessions = append(m.Sessions, Session{Start: now, End: now, Source: "poll observation", Confidence: confidence})
+		}
+	}
+	if state != m.State {
+		m.LastStateChange = now
+		if state == "RUNNING" {
+			m.LastStartedAt = now
+		}
+		if state == "PAUSED" {
+			m.LastPausedAt = now
+		}
+	}
+	m.State = state
+	m.Seen = now
+	m.Uncertain = false
+}
+
+// ObserveRemote records the raw provider state and starts an observation-bounded interval.
+// It deliberately does not infer an exact start time from machine creation or update timestamps.
+func ObserveRemote(m *Machine, remote RemoteMachine, now time.Time) {
+	m.ProviderState = remote.State
+	Observe(m, Normalize(remote.State), now)
+}
+func Confidence(m Machine) string {
+	if m.Uncertain {
+		return "GAP_UNCERTAIN"
+	}
+	if len(m.Sessions) == 0 {
+		return "UNKNOWN"
+	}
+	confidence := "PROVIDER_EXACT"
+	for _, session := range m.Sessions {
+		if session.Confidence == "SIMULATED" {
+			return "SIMULATED"
+		}
+		if session.Confidence == "GAP_UNCERTAIN" {
+			return "GAP_UNCERTAIN"
+		}
+		if session.Confidence != "PROVIDER_EXACT" {
+			confidence = "OBSERVATION_BOUNDED"
+		}
+	}
+	return confidence
+}
+
+func Total(m Machine, from, to time.Time) time.Duration { return TotalAt(m, from, to, false) }
+func TotalAt(m Machine, from, to time.Time, includeOpen bool) time.Duration {
+	var d time.Duration
+	for i, s := range m.Sessions {
+		a, b := s.Start, s.End
+		if includeOpen && i == len(m.Sessions)-1 && m.State == "RUNNING" && !m.Uncertain && to.After(b) {
+			b = to
+		}
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(to) {
+			b = to
+		}
+		if b.After(a) {
+			d += b.Sub(a)
+		}
+	}
+	return d
+}
+func Current(m Machine) time.Duration { return CurrentAt(m, time.Now().UTC()) }
+func CurrentAt(m Machine, now time.Time) time.Duration {
+	if m.State != "RUNNING" || m.Uncertain || len(m.Sessions) == 0 {
+		return 0
+	}
+	s := m.Sessions[len(m.Sessions)-1]
+	if now.After(s.End) {
+		return now.Sub(s.Start)
+	}
+	return s.End.Sub(s.Start)
+}
+
+// resetRuntimeAnchorLocked advances the accumulated monotonic base and starts a fresh in-process anchor.
+// e.mu must be held. The persisted UTC interval remains the source of truth across restarts.
+func (e *Engine) resetRuntimeAnchorLocked(mid string, now time.Time) {
+	i := machineIndex(&e.st, mid)
+	if i < 0 {
+		delete(e.runtimeBase, mid)
+		delete(e.runtimeAnchor, mid)
+		return
+	}
+	m := e.st.Machines[i]
+	if m.State != "RUNNING" || m.Uncertain || len(m.Sessions) == 0 {
+		delete(e.runtimeBase, mid)
+		delete(e.runtimeAnchor, mid)
+		return
+	}
+	base := time.Duration(0)
+	last := m.Sessions[len(m.Sessions)-1]
+	if anchor, ok := e.runtimeAnchor[mid]; ok {
+		base = e.runtimeBase[mid] + time.Since(anchor)
+	} else {
+		base = now.Sub(last.Start)
+	}
+	if base < 0 {
+		base = 0
+	}
+	e.runtimeBase[mid] = base
+	e.runtimeAnchor[mid] = time.Now()
+}
+
+// CurrentDuration uses Go's monotonic clock between successful observations.
+func (e *Engine) CurrentDuration(mid string) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ok := Find(e.st, mid)
+	if !ok {
+		return 0
+	}
+	if anchor, ok := e.runtimeAnchor[mid]; ok && m.State == "RUNNING" && !m.Uncertain {
+		return e.runtimeBase[mid] + time.Since(anchor)
+	}
+	return CurrentAt(m, time.Now().UTC())
+}
+
+// RuntimeTotal uses the monotonic anchor for the currently open interval and UTC intersections for closed intervals.
+func (e *Engine) RuntimeTotal(mid string, from, to time.Time) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ok := Find(e.st, mid)
+	if !ok || len(m.Sessions) == 0 {
+		return 0
+	}
+	if m.State != "RUNNING" || m.Uncertain {
+		return TotalAt(m, from, to, false)
+	}
+	closed := m
+	closed.Sessions = append([]Session(nil), m.Sessions[:len(m.Sessions)-1]...)
+	total := TotalAt(closed, from, to, false)
+	last := m.Sessions[len(m.Sessions)-1]
+	elapsed := e.runtimeBase[mid]
+	if anchor, ok := e.runtimeAnchor[mid]; ok {
+		elapsed += time.Since(anchor)
+	} else {
+		elapsed = time.Now().UTC().Sub(last.Start)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+	}
+	end := last.Start.Add(elapsed)
+	start := last.Start
+	if start.Before(from) {
+		start = from
+	}
+	if end.After(to) {
+		end = to
+	}
+	if end.After(start) {
+		total += end.Sub(start)
+	}
+	return total
+}
+
+func Duration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	return fmt.Sprintf("%dh %02dm %02ds", int64(d/time.Hour), int64(d/time.Minute)%60, int64(d/time.Second)%60)
+}
+func Today(now time.Time) time.Time {
+	n := now.In(time.Local)
+	return time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, n.Location())
+}
+func Find(s State, mid string) (Machine, bool) {
+	for _, m := range s.Machines {
+		if m.ID == mid {
+			return m, true
+		}
+	}
+	return Machine{}, false
+}
+func accountName(s State, aid string) string {
+	for _, a := range s.Accounts {
+		if a.ID == aid {
+			return a.Name
+		}
+	}
+	return aid
+}
+func AccountName(s State, aid string) string { return accountName(s, aid) }
+func accountIndex(s *State, aid string) int {
+	for i := range s.Accounts {
+		if s.Accounts[i].ID == aid {
+			return i
+		}
+	}
+	return -1
+}
+func machineIndex(s *State, mid string) int {
+	for i := range s.Machines {
+		if s.Machines[i].ID == mid {
+			return i
+		}
+	}
+	return -1
+}
+func activeOperation(state string) bool {
+	switch state {
+	case "QUEUED", "VALIDATING", "SUBMITTED", "WAITING_FOR_PROVIDER", "VERIFYING", "INTERRUPTED", "RECONCILIATION_REQUIRED", "TIMED_OUT":
+		return true
+	}
+	return false
+}
+func pendingForMachine(s State, mid string) bool {
+	for _, op := range s.Operations {
+		if op.MachineID == mid && activeOperation(op.State) {
+			return true
+		}
+	}
+	return false
+}
+
+func act(s *State, mid, action string, now time.Time) error {
+	i := machineIndex(s, mid)
+	if i < 0 {
+		return fmt.Errorf("machine not found")
+	}
+	m := &s.Machines[i]
+	if !m.Demo {
+		return fmt.Errorf("use the live operation queue for real machines")
+	}
+	for _, a := range s.Accounts {
+		if a.ID == m.Account && !a.Enabled {
+			return fmt.Errorf("account disabled")
+		}
+	}
+	target := ""
+	if action == "Pause" && m.State == "RUNNING" {
+		target = "PAUSED"
+	}
+	if action == "Resume" && m.State == "PAUSED" {
+		target = "RUNNING"
+	}
+	if target == "" {
+		return fmt.Errorf("machine is not in a state eligible for %s", strings.ToLower(action))
+	}
+	Observe(m, target, now)
+	addEvent(s, m.Name, action, "DEMO VERIFIED", now)
+	return nil
+}
+func (e *Engine) Action(mid, action string) error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return fmt.Errorf("application is closing")
+	}
+	i := machineIndex(&e.st, mid)
+	if i < 0 {
+		e.mu.Unlock()
+		return fmt.Errorf("machine not found")
+	}
+	isDemo := e.st.Machines[i].Demo
+	e.mu.Unlock()
+	if !isDemo {
+		return e.QueueAction(mid, action)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	err := e.change(func(s *State) error { return act(s, mid, action, time.Now().UTC()) })
+	if err == nil {
+		e.resetRuntimeAnchorLocked(mid, time.Now().UTC())
+	}
+	return err
+}
+
+func (e *Engine) QueueAction(mid, action string) error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return fmt.Errorf("application is closing")
+	}
+	i := machineIndex(&e.st, mid)
+	if i < 0 {
+		e.mu.Unlock()
+		return fmt.Errorf("machine not found")
+	}
+	m := e.st.Machines[i]
+	if m.Demo {
+		e.mu.Unlock()
+		return fmt.Errorf("demo machines use the demo action method")
+	}
+	ai := accountIndex(&e.st, m.Account)
+	if ai < 0 || !e.st.Accounts[ai].Enabled {
+		e.mu.Unlock()
+		return fmt.Errorf("account is missing or disabled")
+	}
+	key := e.keys[m.Account]
+	if key == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("account key is not available; reconnect this account")
+	}
+	if e.machineBusy[mid] || pendingForMachine(e.st, mid) {
+		e.mu.Unlock()
+		return fmt.Errorf("another lifecycle operation is already pending for this VPS")
+	}
+	switch action {
+	case "Pause":
+		if m.State != "RUNNING" || m.Uncertain {
+			e.mu.Unlock()
+			return fmt.Errorf("pause requires a freshly verified RUNNING VPS")
+		}
+	case "Resume":
+		if m.State != "PAUSED" || m.Uncertain {
+			e.mu.Unlock()
+			return fmt.Errorf("resume requires a freshly verified PAUSED VPS")
+		}
+	default:
+		e.mu.Unlock()
+		return fmt.Errorf("unsupported lifecycle action")
+	}
+	op := Operation{ID: id(), AccountID: m.Account, MachineID: m.ID, ProviderMachineID: m.ProviderID, Action: action, State: "QUEUED", IdempotencyKey: id(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	if err := e.change(func(s *State) error {
+		s.Operations = append([]Operation{op}, s.Operations...)
+		addEvent(s, m.Name, action, "QUEUED", op.CreatedAt)
+		return nil
+	}); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	e.machineBusy[mid] = true
+	e.launchOperationLocked(op.ID, key, m.Account)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) accountSemaphoreLocked(accountID string) chan struct{} {
+	sem := e.operationSem[accountID]
+	if sem == nil {
+		sem = make(chan struct{}, 3)
+		e.operationSem[accountID] = sem
+	}
+	return sem
+}
+
+func (e *Engine) launchOperationLocked(opID, key, accountID string) {
+	sem := e.accountSemaphoreLocked(accountID)
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			e.executeOperationBody(opID, key)
+		case <-e.stop:
+			e.finishOperation(opID, "INTERRUPTED", "Application is exiting before this queued operation was submitted.", nil)
+		}
+	}()
+}
+
+func (e *Engine) setOperation(opID, state, providerID, message string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		for i := range s.Operations {
+			op := &s.Operations[i]
+			if op.ID == opID {
+				if state != "" {
+					op.State = state
+				}
+				if providerID != "" {
+					op.ProviderID = providerID
+				}
+				if message != "" {
+					op.Error = message
+				}
+				op.UpdatedAt = time.Now().UTC()
+				addEvent(s, op.MachineID, op.Action, op.State, op.UpdatedAt)
+				return nil
+			}
+		}
+		return fmt.Errorf("operation not found")
+	})
+}
+func (e *Engine) finishOperation(opID, state, message string, remote *RemoteMachine) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.change(func(s *State) error {
+		for i := range s.Operations {
+			op := &s.Operations[i]
+			if op.ID != opID {
+				continue
+			}
+			op.State, op.Error, op.UpdatedAt = state, message, time.Now().UTC()
+			if remote != nil {
+				mi := machineIndex(s, op.MachineID)
+				if mi >= 0 {
+					r := *remote
+					m := &s.Machines[mi]
+					m.Name, m.Template, m.Region = r.Name, r.Template.ID, r.Region
+					m.VCPUs, m.MemoryMiB = r.Spec.VCPUs, r.Spec.MemMiB
+					m.DiskGiB = r.Spec.PersistentDiskGiB + r.Spec.RootDiskGiB
+					m.OperationID, m.RuntimeReady = r.OperationID, r.Runtime.Ready
+					ObserveRemote(m, r, time.Now().UTC())
+					m.Health = "Connected"
+				}
+			}
+			addEvent(s, op.MachineID, op.Action, state+func() string {
+				if message != "" {
+					return ": " + message
+				}
+				return ""
+			}(), op.UpdatedAt)
+			return nil
+		}
+		return fmt.Errorf("operation not found")
+	})
+	for i := range e.st.Operations {
+		if e.st.Operations[i].ID == opID {
+			e.resetRuntimeAnchorLocked(e.st.Operations[i].MachineID, time.Now().UTC())
+			delete(e.machineBusy, e.st.Operations[i].MachineID)
+			break
+		}
+	}
+}
+
+func (e *Engine) credentialForSubmission(accountID string) (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ai := accountIndex(&e.st, accountID)
+	if ai < 0 || !e.st.Accounts[ai].Enabled {
+		return "", fmt.Errorf("account is missing or disabled")
+	}
+	key := e.keys[accountID]
+	if key == "" {
+		return "", fmt.Errorf("account credential is unavailable")
+	}
+	return key, nil
+}
+
+func (e *Engine) executeOperationBody(opID, key string) {
+	defer func() {
+		e.mu.Lock()
+		for _, op := range e.st.Operations {
+			if op.ID == opID {
+				delete(e.machineBusy, op.MachineID)
+				break
+			}
+		}
+		e.mu.Unlock()
+	}()
+	e.mu.Lock()
+	var op Operation
+	for _, v := range e.st.Operations {
+		if v.ID == opID {
+			op = v
+			break
+		}
+	}
+	e.mu.Unlock()
+	if op.ID == "" {
+		return
+	}
+	if op.ProviderID == "" {
+		var credentialErr error
+		key, credentialErr = e.credentialForSubmission(op.AccountID)
+		if credentialErr != nil {
+			e.finishOperation(opID, "FAILED", credentialErr.Error(), nil)
+			return
+		}
+	}
+	if op.ProviderID == "" {
+		_ = e.setOperation(opID, "VALIDATING", "", "")
+		current, err := e.api.Machine(key, op.ProviderMachineID)
+		if err != nil {
+			e.finishOperation(opID, "FAILED", err.Error(), nil)
+			return
+		}
+		currentState := Normalize(current.State)
+		target := "PAUSED"
+		if op.Action == "Resume" {
+			target = "RUNNING"
+		}
+		if currentState == target {
+			e.finishOperation(opID, "SUCCEEDED", "Provider already reports the requested state.", &current)
+			return
+		}
+		expected := "RUNNING"
+		if op.Action == "Resume" {
+			expected = "PAUSED"
+		}
+		if currentState != expected {
+			e.finishOperation(opID, "FAILED", "Provider state changed before submission: "+currentState, &current)
+			return
+		}
+		key, err = e.credentialForSubmission(op.AccountID)
+		if err != nil {
+			e.finishOperation(opID, "FAILED", err.Error(), nil)
+			return
+		}
+		providerOp, err := e.api.SubmitLifecycle(key, op.ProviderMachineID, op.Action, op.IdempotencyKey)
+		if err != nil {
+			if ae, ok := err.(*APIError); ok && ae.Code == "operation_conflict" && ae.OperationID != "" {
+				op.ProviderID = ae.OperationID
+				_ = e.setOperation(opID, "WAITING_FOR_PROVIDER", op.ProviderID, "Provider reported an existing operation; tracking it before verifying the requested target state.")
+			} else if strings.Contains(strings.ToLower(err.Error()), "outcome may be unknown") || strings.Contains(strings.ToLower(err.Error()), "accepted request but returned an invalid operation identity") {
+				e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Submission outcome unknown. Retry only with the same idempotency key. "+err.Error(), nil)
+				return
+			} else {
+				e.finishOperation(opID, "FAILED", err.Error(), nil)
+				return
+			}
+		} else {
+			if err = e.setOperation(opID, "SUBMITTED", providerOp.ID, ""); err != nil {
+				return
+			}
+			op.ProviderID = providerOp.ID
+		}
+	}
+	_ = e.setOperation(opID, "WAITING_FOR_PROVIDER", op.ProviderID, "")
+	for attempts := 0; attempts < 12; attempts++ {
+		providerOp, err := e.api.Operation(key, op.ProviderID)
+		if err != nil {
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not confirm provider operation. "+err.Error(), nil)
+			return
+		}
+		if providerOp.MachineID != "" && providerOp.MachineID != op.ProviderMachineID {
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation belongs to a different machine; refusing to apply its result.", nil)
+			return
+		}
+		expectedType := "suspend"
+		if op.Action == "Resume" {
+			expectedType = "resume"
+		}
+		if providerOp.Type != "" && !strings.EqualFold(providerOp.Type, expectedType) {
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation type does not match the requested lifecycle action.", nil)
+			return
+		}
+		switch strings.ToLower(providerOp.State) {
+		case "succeeded":
+			_ = e.setOperation(opID, "VERIFYING", op.ProviderID, "")
+			m, getErr := e.api.Machine(key, op.ProviderMachineID)
+			if getErr != nil {
+				e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Operation succeeded but final machine state could not be read: "+getErr.Error(), nil)
+				return
+			}
+			target := "PAUSED"
+			if op.Action == "Resume" {
+				target = "RUNNING"
+			}
+			if Normalize(m.State) != target {
+				e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation succeeded but machine state is "+Normalize(m.State)+", not "+target, &m)
+				return
+			}
+			e.finishOperation(opID, "SUCCEEDED", "Final provider state verified.", &m)
+			if op.Action == "Resume" {
+				// InstaBox SSH certificates are short-lived. Renew the certificate
+				// after a successful resume so a saved plain-OpenSSH alias works.
+				e.refreshSSHCertificateAfterResume(op.MachineID)
+			}
+			return
+		case "failed":
+			msg := "Provider operation failed"
+			if len(providerOp.Error) > 0 && string(providerOp.Error) != "null" {
+				msg = string(providerOp.Error)
+			}
+			e.finishOperation(opID, "FAILED", msg, nil)
+			return
+		case "queued", "running", "starting", "working", "":
+			// The documented wait=25s long poll returns when state/phase changes or the wait expires.
+		default:
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Unknown provider operation state: "+providerOp.State, nil)
+			return
+		}
+	}
+	e.finishOperation(opID, "TIMED_OUT", "Operation is still pending. Use Reconcile to continue checking the same provider operation.", nil)
+}
+
+func (e *Engine) ReconcileOperation(opID string) error {
+	e.mu.Lock()
+	var op Operation
+	for _, v := range e.st.Operations {
+		if v.ID == opID {
+			op = v
+			break
+		}
+	}
+	if op.ID == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("operation not found")
+	}
+	if !activeOperation(op.State) && op.State != "TIMED_OUT" {
+		e.mu.Unlock()
+		return fmt.Errorf("operation is already terminal")
+	}
+	key := e.keys[op.AccountID]
+	if key == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("reconnect the account before reconciling")
+	}
+	if e.machineBusy[op.MachineID] {
+		e.mu.Unlock()
+		return fmt.Errorf("operation is already being checked")
+	}
+	if op.ProviderID == "" && time.Since(op.CreatedAt) > 6*24*time.Hour {
+		e.mu.Unlock()
+		return fmt.Errorf("idempotency key is too old to safely replay")
+	}
+	e.machineBusy[op.MachineID] = true
+	if op.ProviderID == "" {
+		_ = e.change(func(s *State) error {
+			for i := range s.Operations {
+				if s.Operations[i].ID == opID {
+					s.Operations[i].State = "QUEUED"
+					s.Operations[i].Error = "Replaying original request with its original idempotency key."
+					s.Operations[i].UpdatedAt = time.Now().UTC()
+				}
+			}
+			return nil
+		})
+	}
+	e.launchOperationLocked(opID, key, op.AccountID)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) ActionBulk(machineIDs []string, action string) []error {
+	var errs []error
+	for _, mid := range machineIDs {
+		if err := e.Action(mid, action); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", mid, err))
+		}
+	}
+	return errs
+}
+
+// NextScheduledOccurrence resolves a local wall-clock schedule to the next UTC
+// instant. On a DST fall-back repeated time, the first occurrence is used; on a
+// spring-forward gap, that day's occurrence is skipped rather than shifted.
+func NextScheduledOccurrence(after time.Time, recurrence, zone, localTime string, weekdays []time.Weekday) (time.Time, error) {
+	recurrence = strings.ToUpper(strings.TrimSpace(recurrence))
+	if recurrence != "DAILY" && recurrence != "WEEKLY" {
+		return time.Time{}, fmt.Errorf("recurrence must be DAILY or WEEKLY")
+	}
+	parts := strings.Split(strings.TrimSpace(localTime), ":")
+	if len(parts) != 2 {
+		return time.Time{}, fmt.Errorf("local time must use HH:MM")
+	}
+	hour, e1 := strconv.Atoi(parts[0])
+	minute, e2 := strconv.Atoi(parts[1])
+	if e1 != nil || e2 != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return time.Time{}, fmt.Errorf("local time must be a valid HH:MM value")
+	}
+	var loc *time.Location
+	var err error
+	if zone == "" || strings.EqualFold(zone, "Local") {
+		loc = time.Local
+	} else {
+		loc, err = time.LoadLocation(zone)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("unknown IANA time zone %q", zone)
+		}
+	}
+	daySet := map[time.Weekday]bool{}
+	for _, day := range weekdays {
+		if day < time.Sunday || day > time.Saturday {
+			return time.Time{}, fmt.Errorf("invalid weekday")
+		}
+		daySet[day] = true
+	}
+	if recurrence == "WEEKLY" && len(daySet) == 0 {
+		return time.Time{}, fmt.Errorf("select at least one weekday for a weekly schedule")
+	}
+	localAfter := after.In(loc)
+	// Search by local calendar date. Searching UTC minutes within each local
+	// date avoids Go's unspecified choice for ambiguous wall-clock times.
+	for offset := 0; offset < 15; offset++ {
+		date := time.Date(localAfter.Year(), localAfter.Month(), localAfter.Day()+offset, 12, 0, 0, 0, loc)
+		if recurrence == "WEEKLY" && !daySet[date.Weekday()] {
+			continue
+		}
+		midnight := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, loc)
+		start := midnight.Add(-2 * time.Hour)
+		end := midnight.Add(26 * time.Hour)
+		var candidate time.Time
+		for instant := start; instant.Before(end); instant = instant.Add(time.Minute) {
+			local := instant.In(loc)
+			if local.Year() == date.Year() && local.Month() == date.Month() && local.Day() == date.Day() && local.Hour() == hour && local.Minute() == minute {
+				candidate = instant
+				break // first occurrence on a fall-back day
+			}
+		}
+		if !candidate.IsZero() && candidate.After(after) {
+			return candidate.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("could not resolve the next schedule occurrence")
+}
+
+func FormatWeekdays(days []time.Weekday) string {
+	labels := map[time.Weekday]string{time.Sunday: "SUN", time.Monday: "MON", time.Tuesday: "TUE", time.Wednesday: "WED", time.Thursday: "THU", time.Friday: "FRI", time.Saturday: "SAT"}
+	parts := make([]string, 0, len(days))
+	for _, day := range days {
+		if label, ok := labels[day]; ok {
+			parts = append(parts, label)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func ParseWeekdays(value string) ([]time.Weekday, error) {
+	names := map[string]time.Weekday{"SUN": time.Sunday, "SUNDAY": time.Sunday, "MON": time.Monday, "MONDAY": time.Monday, "TUE": time.Tuesday, "TUESDAY": time.Tuesday, "WED": time.Wednesday, "WEDNESDAY": time.Wednesday, "THU": time.Thursday, "THURSDAY": time.Thursday, "FRI": time.Friday, "FRIDAY": time.Friday, "SAT": time.Saturday, "SATURDAY": time.Saturday}
+	seen := map[time.Weekday]bool{}
+	var days []time.Weekday
+	for _, raw := range strings.Split(value, ",") {
+		name := strings.ToUpper(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		day, ok := names[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown weekday %q; use MON,TUE,WED,THU,FRI,SAT,SUN", name)
+		}
+		if !seen[day] {
+			seen[day] = true
+			days = append(days, day)
+		}
+	}
+	if len(days) == 0 {
+		return nil, fmt.Errorf("enter at least one weekday, e.g. MON,WED,FRI")
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i] < days[j] })
+	return days, nil
+}
+
+func (e *Engine) ScheduleRecurring(mid, action, recurrence, zone, localTime string, weekdays []time.Weekday) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		m, ok := Find(*s, mid)
+		if !ok || (action != "Pause" && action != "Resume") {
+			return fmt.Errorf("invalid recurring schedule")
+		}
+		if !m.Demo {
+			ai := accountIndex(s, m.Account)
+			if ai < 0 || !s.Accounts[ai].Enabled || e.keys[m.Account] == "" {
+				return fmt.Errorf("live account must be connected and enabled before scheduling")
+			}
+		}
+		next, err := NextScheduledOccurrence(time.Now(), recurrence, zone, localTime, weekdays)
+		if err != nil {
+			return err
+		}
+		tz := zone
+		if tz == "" {
+			tz = "Local"
+		}
+		dayCopy := append([]time.Weekday(nil), weekdays...)
+		task := Task{ID: id(), Machine: mid, Action: action, At: next, Enabled: true, Demo: m.Demo, Recurrence: strings.ToUpper(recurrence), TimeZone: tz, LocalTime: localTime, Weekdays: dayCopy}
+		s.Tasks = append(s.Tasks, task)
+		addEvent(s, m.Name, "Schedule "+action, "CREATED · "+task.Recurrence+" · "+task.LocalTime+" "+task.TimeZone, time.Now().UTC())
+		return nil
+	})
+}
+
+func (e *Engine) Schedule(mid, action string, at time.Time) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		m, ok := Find(*s, mid)
+		if !ok || !at.After(time.Now()) || (action != "Pause" && action != "Resume") {
+			return fmt.Errorf("invalid schedule")
+		}
+		if !m.Demo {
+			ai := accountIndex(s, m.Account)
+			if ai < 0 || !s.Accounts[ai].Enabled || e.keys[m.Account] == "" {
+				return fmt.Errorf("live account must be connected and enabled before scheduling")
+			}
+		}
+		s.Tasks = append(s.Tasks, Task{ID: id(), Machine: mid, Action: action, At: at.UTC(), Enabled: true, Demo: m.Demo})
+		addEvent(s, m.Name, "Schedule "+action, "CREATED", time.Now().UTC())
+		return nil
+	})
+}
+func (e *Engine) Cancel(tid string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		for i := range s.Tasks {
+			if s.Tasks[i].ID == tid && s.Tasks[i].Enabled {
+				s.Tasks[i].Enabled = false
+				addEvent(s, tid, "Cancel schedule", "CANCELLED", time.Now().UTC())
+				return nil
+			}
+		}
+		return fmt.Errorf("active task not found")
+	})
+}
+
+// SetSSHAlias persists the user's friendly OpenSSH host alias for a provider-backed VPS.
+func (e *Engine) SetSSHAlias(mid, alias string) error {
+	if alias != "" {
+		if err := sshconfig.ValidateAlias(alias); err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		if s.Machines[idx].Demo {
+			return fmt.Errorf("SSH aliases are available only for real InstaBox machines")
+		}
+		s.Machines[idx].SSHAlias = alias
+		addEvent(s, s.Machines[idx].Name, "SSH alias", func() string {
+			if alias == "" {
+				return "SSH alias removed"
+			}
+			return "SSH alias set to " + alias
+		}(), time.Now().UTC())
+		return nil
+	})
+}
+
+func (e *Engine) sshCredential(mid string) (Machine, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	idx := machineIndex(&e.st, mid)
+	if idx < 0 {
+		return Machine{}, "", fmt.Errorf("VPS not found")
+	}
+	m := e.st.Machines[idx]
+	if m.Demo {
+		return Machine{}, "", fmt.Errorf("SSH aliases are available only for real InstaBox machines")
+	}
+	ai := accountIndex(&e.st, m.Account)
+	if ai < 0 {
+		return Machine{}, "", fmt.Errorf("VPS account was not found")
+	}
+	key := e.keys[m.Account]
+	if key == "" {
+		return Machine{}, "", fmt.Errorf("reconnect the VPS account before generating SSH configuration")
+	}
+	if !e.st.Accounts[ai].Enabled {
+		return Machine{}, "", fmt.Errorf("the VPS account is disabled")
+	}
+	return m, key, nil
+}
+
+func accountSSHKeyPath(accountID string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", fmt.Errorf("could not locate the Windows user profile for SSH keys")
+	}
+	hash := sha256.Sum256([]byte(accountID))
+	dir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", fmt.Errorf("create SSH directory: %w", err)
+	}
+	return filepath.Join(dir, "instabox-"+hex.EncodeToString(hash[:8])+".ed25519"), nil
+}
+
+func sshKeygenPath() (string, error) {
+	if p, err := exec.LookPath("ssh-keygen"); err == nil {
+		return p, nil
+	}
+	if windir := os.Getenv("WINDIR"); windir != "" {
+		p := filepath.Join(windir, "System32", "OpenSSH", "ssh-keygen.exe")
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("Windows OpenSSH Client is not installed. Install the optional OpenSSH Client capability first")
+}
+
+func ensureSSHKeyPair(accountID string) (string, string, error) {
+	privatePath, err := accountSSHKeyPath(accountID)
+	if err != nil {
+		return "", "", err
+	}
+	publicPath := privatePath + ".pub"
+	privateInfo, privateErr := os.Stat(privatePath)
+	publicInfo, publicErr := os.Stat(publicPath)
+	if privateErr == nil && publicErr == nil && privateInfo.Size() > 0 && publicInfo.Size() > 0 {
+		b, err := os.ReadFile(publicPath)
+		if err != nil {
+			return "", "", fmt.Errorf("read SSH public key: %w", err)
+		}
+		fields := strings.Fields(string(b))
+		if len(fields) < 2 || fields[0] != "ssh-ed25519" {
+			return "", "", fmt.Errorf("saved InstaBox SSH public key is invalid")
+		}
+		return privatePath, strings.TrimSpace(string(b)), nil
+	}
+	if privateErr == nil || publicErr == nil {
+		return "", "", fmt.Errorf("SSH key pair is incomplete (%s); remove the incomplete InstaBox key pair before regenerating it", privatePath)
+	}
+	keygen, err := sshKeygenPath()
+	if err != nil {
+		return "", "", err
+	}
+	cmd := exec.Command(keygen, "-q", "-t", "ed25519", "-N", "", "-C", "InstaBox Control Center "+accountID, "-f", privatePath)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 800 {
+			msg = msg[:800]
+		}
+		if msg == "" {
+			return "", "", fmt.Errorf("could not generate an SSH key pair: %w", runErr)
+		}
+		return "", "", fmt.Errorf("could not generate an SSH key pair: %s", msg)
+	}
+	b, err := os.ReadFile(publicPath)
+	if err != nil {
+		return "", "", fmt.Errorf("read generated SSH public key: %w", err)
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) < 2 || fields[0] != "ssh-ed25519" {
+		return "", "", fmt.Errorf("ssh-keygen produced an invalid public key")
+	}
+	return privatePath, strings.TrimSpace(string(b)), nil
+}
+
+func writeSSHMaterial(path, value string) error {
+	if strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\x00") {
+		return fmt.Errorf("refusing to write empty or invalid SSH material")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".instabox-ssh-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err = tmp.Chmod(0600); err == nil {
+		_, err = tmp.WriteString(strings.TrimSpace(value) + "\n")
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func (e *Engine) issueSSHConnection(mid string) (Machine, string, SSHConnection, error) {
+	m, key, err := e.sshCredential(mid)
+	if err != nil {
+		return Machine{}, "", SSHConnection{}, err
+	}
+	privatePath, publicKey, err := ensureSSHKeyPair(m.Account)
+	if err != nil {
+		return Machine{}, "", SSHConnection{}, err
+	}
+	conn, err := e.api.CreateSSHConnection(key, m.ProviderID, publicKey, id())
+	if err != nil {
+		return Machine{}, "", SSHConnection{}, err
+	}
+	return m, privatePath, conn, nil
+}
+
+// GenerateSSHConfig obtains a provider-issued SSH certificate directly through
+// the selected account API key, writes host CA trust, and manages one SSH alias.
+// It never invokes or reads the global InstaBox CLI login.
+func (e *Engine) GenerateSSHConfig(mid, alias, configPath string) error {
+	if err := sshconfig.ValidateAlias(alias); err != nil {
+		return err
+	}
+	m, privatePath, conn, err := e.issueSSHConnection(mid)
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	sshDir := filepath.Join(home, ".ssh")
+	if configPath == "" {
+		configPath = filepath.Join(sshDir, "config")
+	}
+	knownHostsPath := filepath.Join(sshDir, "known_hosts")
+	certificatePath := privatePath + "-cert.pub"
+	if err = writeSSHMaterial(certificatePath, conn.Certificate); err != nil {
+		return fmt.Errorf("save SSH certificate: %w", err)
+	}
+	if err = sshconfig.UpsertHostCA(knownHostsPath, alias, conn.HostTrust.Principals, conn.HostTrust.PublicKey); err != nil {
+		return fmt.Errorf("configure InstaBox gateway host trust: %w", err)
+	}
+	block, err := sshconfig.HostBlockFromConnection(alias, conn.Host, conn.Port, conn.Username, privatePath, certificatePath)
+	if err != nil {
+		_ = sshconfig.RemoveHostCA(knownHostsPath, alias)
+		return err
+	}
+	previousAlias := m.SSHAlias
+	if err = e.SetSSHAlias(mid, alias); err != nil {
+		_ = sshconfig.RemoveHostCA(knownHostsPath, alias)
+		return err
+	}
+	if err = sshconfig.UpsertManaged(configPath, alias, block); err != nil {
+		_ = e.SetSSHAlias(mid, previousAlias)
+		_ = sshconfig.RemoveHostCA(knownHostsPath, alias)
+		return err
+	}
+	if previousAlias != "" && previousAlias != alias {
+		if err = sshconfig.RemoveManaged(configPath, previousAlias); err != nil {
+			return fmt.Errorf("new alias was created but previous alias cleanup failed: %w", err)
+		}
+		if err = sshconfig.RemoveHostCA(knownHostsPath, previousAlias); err != nil {
+			return fmt.Errorf("new alias was created but previous host trust cleanup failed: %w", err)
+		}
+	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return nil
+		}
+		m := &s.Machines[idx]
+		m.SSHPrivateKeyPath, m.SSHCertificatePath, m.SSHKnownHostsPath = privatePath, certificatePath, knownHostsPath
+		m.SSHHost, m.SSHUsername, m.SSHPort = conn.Host, conn.Username, conn.Port
+		m.SSHCertificateExpiresAt = conn.ExpiresAt
+		addEvent(s, m.Name, "SSH configuration", "SUCCESS · direct API certificate issued and OpenSSH alias updated", time.Now().UTC())
+		return nil
+	})
+	e.mu.Unlock()
+	return nil
+}
+
+// RefreshSSHCertificate renews the provider-issued certificate for the same
+// account-scoped public key and updates gateway trust if the provider rotated it.
+func (e *Engine) RefreshSSHCertificate(mid string) error {
+	m, key, err := e.sshCredential(mid)
+	if err != nil {
+		return err
+	}
+	if m.SSHPrivateKeyPath == "" {
+		return fmt.Errorf("generate the SSH alias first so its account-specific key pair exists")
+	}
+	pub, err := os.ReadFile(m.SSHPrivateKeyPath + ".pub")
+	if err != nil {
+		return fmt.Errorf("read account SSH public key: %w", err)
+	}
+	conn, err := e.api.CreateSSHConnection(key, m.ProviderID, strings.TrimSpace(string(pub)), id())
+	if err != nil {
+		return err
+	}
+	certPath := m.SSHCertificatePath
+	if certPath == "" {
+		certPath = m.SSHPrivateKeyPath + "-cert.pub"
+	}
+	if err = writeSSHMaterial(certPath, conn.Certificate); err != nil {
+		return fmt.Errorf("save refreshed SSH certificate: %w", err)
+	}
+	knownHostsPath := m.SSHKnownHostsPath
+	if knownHostsPath == "" {
+		home, _ := os.UserHomeDir()
+		knownHostsPath = filepath.Join(home, ".ssh", "known_hosts")
+	}
+	if err = sshconfig.UpsertHostCA(knownHostsPath, m.SSHAlias, conn.HostTrust.Principals, conn.HostTrust.PublicKey); err != nil {
+		return fmt.Errorf("refresh InstaBox gateway host trust: %w", err)
+	}
+	if m.SSHAlias != "" {
+		block, blockErr := sshconfig.HostBlockFromConnection(m.SSHAlias, conn.Host, conn.Port, conn.Username, m.SSHPrivateKeyPath, certPath)
+		if blockErr != nil {
+			return blockErr
+		}
+		configPath := sshconfig.DefaultConfigPath()
+		if configPath == "" {
+			return fmt.Errorf("could not determine the Windows user SSH config path")
+		}
+		if err = sshconfig.UpsertManaged(configPath, m.SSHAlias, block); err != nil {
+			return fmt.Errorf("update OpenSSH alias after certificate refresh: %w", err)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return nil
+		}
+		s.Machines[idx].SSHHost = conn.Host
+		s.Machines[idx].SSHPort = conn.Port
+		s.Machines[idx].SSHUsername = conn.Username
+		s.Machines[idx].SSHCertificateExpiresAt = conn.ExpiresAt
+		s.Machines[idx].SSHCertificatePath = certPath
+		s.Machines[idx].SSHKnownHostsPath = knownHostsPath
+		return nil
+	})
+}
+
+// refreshSSHCertificateAfterResume renews SSH credentials after a verified
+// resume. A renewal failure never rolls back the already-completed VPS action.
+func (e *Engine) refreshSSHCertificateAfterResume(mid string) {
+	e.mu.Lock()
+	i := machineIndex(&e.st, mid)
+	if i < 0 || e.st.Machines[i].Demo || strings.TrimSpace(e.st.Machines[i].SSHAlias) == "" || e.sshRefreshBusy[mid] {
+		e.mu.Unlock()
+		return
+	}
+	e.sshRefreshBusy[mid] = true
+	name := e.st.Machines[i].Name
+	e.mu.Unlock()
+	err := e.RefreshSSHCertificate(mid)
+	now := time.Now().UTC()
+	e.mu.Lock()
+	delete(e.sshRefreshBusy, mid)
+	_ = e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return nil
+		}
+		result := "SUCCESS · SSH certificate refreshed automatically after resume"
+		if err != nil {
+			result = "FAILED · automatic SSH certificate refresh after resume: " + err.Error()
+		}
+		addEvent(s, name, "SSH certificate refresh", result, now)
+		return nil
+	})
+	e.mu.Unlock()
+}
+
+func (e *Engine) RemoveSSHConfig(mid, configPath string) error {
+	e.mu.Lock()
+	idx := machineIndex(&e.st, mid)
+	if idx < 0 {
+		e.mu.Unlock()
+		return fmt.Errorf("VPS not found")
+	}
+	alias := e.st.Machines[idx].SSHAlias
+	e.mu.Unlock()
+	if alias == "" {
+		return nil
+	}
+	if configPath == "" {
+		configPath = sshconfig.DefaultConfigPath()
+	}
+	if err := e.SetSSHAlias(mid, ""); err != nil {
+		return err
+	}
+	if err := sshconfig.RemoveManaged(configPath, alias); err != nil {
+		_ = e.SetSSHAlias(mid, alias)
+		return err
+	}
+	e.mu.Lock()
+	knownHosts := ""
+	if idx := machineIndex(&e.st, mid); idx >= 0 {
+		knownHosts = e.st.Machines[idx].SSHKnownHostsPath
+	}
+	e.mu.Unlock()
+	if knownHosts == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			knownHosts = filepath.Join(home, ".ssh", "known_hosts")
+		}
+	}
+	if knownHosts != "" {
+		if err := sshconfig.RemoveHostCA(knownHosts, alias); err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		if idx := machineIndex(s, mid); idx >= 0 {
+			s.Machines[idx].SSHHost = ""
+			s.Machines[idx].SSHPort = 0
+			s.Machines[idx].SSHUsername = ""
+			s.Machines[idx].SSHCertificateExpiresAt = time.Time{}
+		}
+		return nil
+	})
+	e.mu.Unlock()
+	return nil
+}
+
+// FetchUsage requests workspace usage with that workspace's own API key.
+func (e *Engine) FetchUsage(accountID string) (json.RawMessage, error) {
+	e.mu.Lock()
+	ai := accountIndex(&e.st, accountID)
+	if ai < 0 {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("account not found")
+	}
+	if !e.st.Accounts[ai].Enabled {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("account is disabled")
+	}
+	key := e.keys[accountID]
+	e.mu.Unlock()
+	if key == "" {
+		return nil, fmt.Errorf("reconnect this workspace before requesting usage")
+	}
+	return e.api.Usage(key)
+}
+
+// FetchMetrics uses the selected machine's owning workspace credential. It
+// performs a read-only provider metrics request and never wakes paused machines.
+func (e *Engine) FetchMetrics(mid string, since time.Time) (json.RawMessage, error) {
+	e.mu.Lock()
+	idx := machineIndex(&e.st, mid)
+	if idx < 0 {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("VPS not found")
+	}
+	m := e.st.Machines[idx]
+	ai := accountIndex(&e.st, m.Account)
+	if ai < 0 {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("VPS account was not found")
+	}
+	if !e.st.Accounts[ai].Enabled {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("VPS account is disabled")
+	}
+	key := e.keys[m.Account]
+	providerID := m.ProviderID
+	e.mu.Unlock()
+	if key == "" {
+		return nil, fmt.Errorf("reconnect the VPS account before requesting metrics")
+	}
+	return e.api.Metrics(key, providerID, since)
+}
+
+func (e *Engine) SetLight(v bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error { s.Light = v; return nil })
+}
+func (e *Engine) SetPoll(v int) error {
+	if v < 5 || v > 120 {
+		return fmt.Errorf("polling interval must be between 5 and 120 seconds")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error { s.Poll = v; return nil })
+}
+func (e *Engine) Toggle(aid string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := accountIndex(s, aid)
+		if i < 0 {
+			return fmt.Errorf("account not found")
+		}
+		s.Accounts[i].Enabled = !s.Accounts[i].Enabled
+		if s.Accounts[i].Enabled {
+			s.Accounts[i].Next = time.Now().UTC()
+			s.Accounts[i].Health = "Reconnecting"
+		} else {
+			s.Accounts[i].Health = "Disabled"
+		}
+		for j := range s.Machines {
+			if s.Machines[j].Account == aid {
+				s.Machines[j].Uncertain = true
+				if s.Accounts[i].Enabled {
+					s.Machines[j].Health = "Reconnecting"
+				} else {
+					s.Machines[j].Health = "Account disabled"
+				}
+			}
+		}
+		return nil
+	})
+}
+func (e *Engine) RenameAccount(aid, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("account name is required")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := accountIndex(s, aid)
+		if i < 0 {
+			return fmt.Errorf("account not found")
+		}
+		s.Accounts[i].Name = name
+		addEvent(s, name, "Rename account", "UPDATED", time.Now().UTC())
+		return nil
+	})
+}
+func (e *Engine) RemoveAccount(aid string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.busy[aid] {
+		return fmt.Errorf("account sync is in progress; try again after it completes")
+	}
+	for _, op := range e.st.Operations {
+		if op.AccountID == aid && activeOperation(op.State) {
+			return fmt.Errorf("account has a pending operation; reconcile it before removal")
+		}
+	}
+	err := e.change(func(s *State) error {
+		i := accountIndex(s, aid)
+		if i < 0 {
+			return fmt.Errorf("account not found")
+		}
+		name := s.Accounts[i].Name
+		s.Accounts = append(s.Accounts[:i], s.Accounts[i+1:]...)
+		for j := range s.Machines {
+			if s.Machines[j].Account == aid {
+				s.Machines[j].Health = "Account removed · history retained"
+				s.Machines[j].Uncertain = true
+			}
+		}
+		addEvent(s, name, "Remove account", "ACCOUNT REMOVED; MACHINE HISTORY RETAINED", time.Now().UTC())
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	delete(e.keys, aid)
+	if cs, ok := e.store.(CredentialStore); ok {
+		return cs.DeleteCredential(aid)
+	}
+	return nil
+}
+
+func (e *Engine) Connect(name, key string) error {
+	name, key = strings.TrimSpace(name), strings.TrimSpace(key)
+	if name == "" || key == "" {
+		return fmt.Errorf("account label and API key are required")
+	}
+	identity, err := e.api.Identity(key)
+	if err != nil {
+		return err
+	}
+	machines, err := e.api.Inventory(key)
+	if err != nil {
+		return err
+	}
+	aid := keyID(key)
+	if cs, ok := e.store.(CredentialStore); ok {
+		if err := cs.SaveCredential(aid, key); err != nil {
+			return fmt.Errorf("Windows Credential Manager could not save the API key: %w", err)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		if cs, ok := e.store.(CredentialStore); ok {
+			_ = cs.DeleteCredential(aid)
+		}
+		return fmt.Errorf("application is closing")
+	}
+	err = e.change(func(s *State) error {
+		i := accountIndex(s, aid)
+		if i < 0 {
+			s.Accounts = append(s.Accounts, Account{ID: aid, Name: name, Workspace: identity, Enabled: true})
+		} else {
+			s.Accounts[i].Name = name
+			s.Accounts[i].Workspace = identity
+			s.Accounts[i].Enabled = true
+		}
+		applyInventory(s, aid, machines, time.Now().UTC())
+		return nil
+	})
+	if err == nil {
+		e.keys[aid] = key
+		for _, m := range e.st.Machines {
+			if m.Account == aid {
+				e.resetRuntimeAnchorLocked(m.ID, time.Now().UTC())
+			}
+		}
+	} else if cs, ok := e.store.(CredentialStore); ok {
+		_ = cs.DeleteCredential(aid)
+	}
+	return err
+}
+func (e *Engine) ReplaceAccountKey(aid, key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return fmt.Errorf("new API key is required")
+	}
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return fmt.Errorf("application is closing")
+	}
+	ai := accountIndex(&e.st, aid)
+	if ai < 0 {
+		e.mu.Unlock()
+		return fmt.Errorf("account not found")
+	}
+	if e.st.Accounts[ai].Demo {
+		e.mu.Unlock()
+		return fmt.Errorf("demo accounts cannot replace API credentials")
+	}
+	if e.busy[aid] {
+		e.mu.Unlock()
+		return fmt.Errorf("account synchronization is in progress")
+	}
+	for _, op := range e.st.Operations {
+		if op.AccountID == aid && activeOperation(op.State) {
+			e.mu.Unlock()
+			return fmt.Errorf("reconcile pending operations before replacing this key")
+		}
+	}
+	e.busy[aid] = true
+	e.wg.Add(1)
+	workspace := e.st.Accounts[ai].Workspace
+	oldKey := e.keys[aid]
+	e.mu.Unlock()
+	defer func() { e.mu.Lock(); delete(e.busy, aid); e.mu.Unlock(); e.wg.Done() }()
+	identity, err := e.api.Identity(key)
+	if err != nil {
+		return err
+	}
+	if workspace != "" && identity != workspace {
+		return fmt.Errorf("new API key belongs to a different workspace; add it as a separate account instead")
+	}
+	machines, err := e.api.Inventory(key)
+	if err != nil {
+		return err
+	}
+	cs, hasCredentials := e.store.(CredentialStore)
+	if hasCredentials {
+		if err = cs.SaveCredential(aid, key); err != nil {
+			return fmt.Errorf("Windows Credential Manager could not replace the API key: %w", err)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		if hasCredentials {
+			if oldKey != "" {
+				_ = cs.SaveCredential(aid, oldKey)
+			} else {
+				_ = cs.DeleteCredential(aid)
+			}
+		}
+		return fmt.Errorf("application is closing")
+	}
+	err = e.change(func(s *State) error {
+		ai := accountIndex(s, aid)
+		if ai < 0 {
+			return fmt.Errorf("account not found")
+		}
+		s.Accounts[ai].Workspace = identity
+		s.Accounts[ai].Enabled = true
+		applyInventory(s, aid, machines, time.Now().UTC())
+		addEvent(s, s.Accounts[ai].Name, "Replace API key", "VALIDATED AND UPDATED", time.Now().UTC())
+		return nil
+	})
+	if err != nil {
+		if hasCredentials {
+			if oldKey != "" {
+				_ = cs.SaveCredential(aid, oldKey)
+			} else {
+				_ = cs.DeleteCredential(aid)
+			}
+		}
+		return err
+	}
+	e.keys[aid] = key
+	for _, m := range e.st.Machines {
+		if m.Account == aid {
+			e.resetRuntimeAnchorLocked(m.ID, time.Now().UTC())
+		}
+	}
+	return nil
+}
+
+func (e *Engine) RefreshAccount(aid string) error {
+	e.mu.Lock()
+	key := e.keys[aid]
+	if key == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("reconnect account to refresh")
+	}
+	if e.busy[aid] {
+		e.mu.Unlock()
+		return fmt.Errorf("account refresh already running")
+	}
+	e.busy[aid] = true
+	e.wg.Add(1)
+	go e.poll(aid, key)
+	e.mu.Unlock()
+	return nil
+}
+func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
+	seen := map[string]bool{}
+	for _, r := range ms {
+		mid := aid + "/" + r.ID
+		seen[mid] = true
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			s.Machines = append(s.Machines, Machine{ID: mid, ProviderID: r.ID, Account: aid, Uncertain: true})
+			idx = len(s.Machines) - 1
+		}
+		m := &s.Machines[idx]
+		m.ProviderID, m.Name, m.Template, m.Region = r.ID, r.Name, r.Template.ID, r.Region
+		m.VCPUs, m.MemoryMiB = r.Spec.VCPUs, r.Spec.MemMiB
+		m.DiskGiB, m.OperationID, m.RuntimeReady = r.Spec.PersistentDiskGiB+r.Spec.RootDiskGiB, r.OperationID, r.Runtime.Ready
+		m.ProviderState = r.State
+		if m.CreatedAt.IsZero() {
+			m.CreatedAt = r.CreatedAt
+		}
+		ObserveRemote(m, r, now)
+		m.Health = "Connected"
+	}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if m.Account == aid && !m.Demo && !seen[m.ID] {
+			m.Uncertain = true
+			m.Health = "Not present in latest complete inventory"
+		}
+	}
+	if i := accountIndex(s, aid); i >= 0 {
+		s.Accounts[i].Health = "Connected"
+		s.Accounts[i].LastSync = now
+		s.Accounts[i].Failures = 0
+		s.Accounts[i].Next = now.Add(time.Duration(s.Poll) * time.Second)
+	}
+}
+func (e *Engine) poll(aid, key string) {
+	defer e.wg.Done()
+	e.mu.Lock()
+	sem := e.accountSemaphoreLocked(aid)
+	e.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+	case <-e.stop:
+		e.mu.Lock()
+		delete(e.busy, aid)
+		e.mu.Unlock()
+		return
+	}
+	machines, err := e.api.Inventory(key)
+	<-sem
+	e.mu.Lock()
+	delete(e.busy, aid)
+	now := time.Now().UTC()
+	var resumedWithAliases []string
+	if err == nil {
+		if ai := accountIndex(&e.st, aid); ai >= 0 && e.st.Accounts[ai].Enabled {
+			for _, remote := range machines {
+				mid := aid + "/" + remote.ID
+				if idx := machineIndex(&e.st, mid); idx >= 0 {
+					previous := e.st.Machines[idx]
+					if !previous.Demo && previous.SSHAlias != "" && Normalize(previous.State) == "PAUSED" && Normalize(remote.State) == "RUNNING" {
+						resumedWithAliases = append(resumedWithAliases, mid)
+					}
+				}
+			}
+		}
+	}
+	saveErr := e.change(func(s *State) error {
+		ai := accountIndex(s, aid)
+		if ai < 0 {
+			return nil
+		}
+		if !s.Accounts[ai].Enabled {
+			return nil
+		}
+		if err == nil {
+			applyInventory(s, aid, machines, now)
+			addEvent(s, s.Accounts[ai].Name, "Inventory sync", fmt.Sprintf("SUCCESS · %d VPS", len(machines)), now)
+			return nil
+		}
+		a := &s.Accounts[ai]
+		a.Failures++
+		delay := time.Duration(15) * time.Second
+		for j := 1; j < a.Failures && delay < 120*time.Second; j++ {
+			delay *= 2
+		}
+		if delay > 120*time.Second {
+			delay = 120 * time.Second
+		}
+		if delay < 120*time.Second {
+			var jitter [1]byte
+			if _, rerr := rand.Read(jitter[:]); rerr == nil {
+				delay += time.Duration(jitter[0]%4) * time.Second
+			}
+			if delay > 120*time.Second {
+				delay = 120 * time.Second
+			}
+		}
+		if retry := Backoff(err); retry > delay {
+			delay = retry
+		}
+		a.Next = now.Add(delay)
+		a.Health = err.Error()
+		for i := range s.Machines {
+			m := &s.Machines[i]
+			if m.Account == aid {
+				m.Uncertain = true
+				m.Health = "API unavailable · last state retained"
+			}
+		}
+		addEvent(s, a.Name, "Inventory sync", "FAILED · "+err.Error(), now)
+		return nil
+	})
+	e.mu.Unlock()
+
+	// A resume can also happen in the InstaBox dashboard or CLI, outside this
+	// app's operation queue. Detect PAUSED -> RUNNING during sync and refresh
+	// any configured SSH aliases in that case too.
+	if err == nil && saveErr == nil {
+		for _, mid := range resumedWithAliases {
+			e.refreshSSHCertificateAfterResume(mid)
+		}
+	}
+}
+
+func (e *Engine) Tick(now time.Time) {
+	type scheduledAction struct{ machineID, action string }
+	var dueLive []scheduledAction
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	due := false
+	for _, m := range e.st.Machines {
+		if m.Demo && now.Sub(m.Seen) >= time.Duration(e.st.Poll)*time.Second {
+			if i := accountIndex(&e.st, m.Account); i >= 0 && e.st.Accounts[i].Enabled {
+				due = true
+			}
+		}
+		if !m.Demo && !m.Uncertain && !m.Seen.IsZero() && now.Sub(m.Seen) > 45*time.Second {
+			due = true
+		}
+	}
+	for _, t := range e.st.Tasks {
+		if t.Enabled && !now.Before(t.At) {
+			due = true
+		}
+	}
+	if due {
+		_ = e.change(func(s *State) error {
+			for i := range s.Machines {
+				m := &s.Machines[i]
+				if m.Demo && now.Sub(m.Seen) >= time.Duration(s.Poll)*time.Second {
+					if ai := accountIndex(s, m.Account); ai >= 0 && s.Accounts[ai].Enabled {
+						Observe(m, m.State, now)
+					}
+				}
+				if !m.Demo && !m.Uncertain && !m.Seen.IsZero() && now.Sub(m.Seen) > 45*time.Second {
+					if ai := accountIndex(s, m.Account); ai >= 0 && s.Accounts[ai].Enabled {
+						m.Uncertain = true
+						m.Health = "STALE · last verified state older than 45 seconds"
+						addEvent(s, m.Name, "Monitoring", "STALE · last verified state older than 45 seconds", now)
+					}
+				}
+			}
+			for i := range s.Tasks {
+				t := &s.Tasks[i]
+				if !t.Enabled || now.Before(t.At) {
+					continue
+				}
+				dueAt := t.At
+				if t.Recurrence == "DAILY" || t.Recurrence == "WEEKLY" {
+					next, nextErr := NextScheduledOccurrence(now, t.Recurrence, t.TimeZone, t.LocalTime, t.Weekdays)
+					if nextErr != nil {
+						t.Enabled = false
+						addEvent(s, t.Machine, t.Action, "DISABLED · NEXT RUN COULD NOT BE RESOLVED: "+nextErr.Error(), now)
+						continue
+					}
+					t.At = next
+					t.Runs++
+					t.LastRunAt = dueAt
+				} else {
+					t.Enabled = false
+				}
+				if now.Sub(dueAt) > 30*time.Second {
+					addEvent(s, t.Machine, t.Action, "MISSED · SKIPPED · NEXT RUN "+t.At.Local().Format("2006-01-02 15:04"), now)
+					continue
+				}
+				m, ok := Find(*s, t.Machine)
+				if !ok {
+					addEvent(s, t.Machine, t.Action, "FAILED · MACHINE NOT FOUND", now)
+					continue
+				}
+				if m.Demo {
+					if err := act(s, t.Machine, t.Action, now); err != nil {
+						addEvent(s, m.Name, t.Action, "FAILED · "+err.Error(), now)
+					}
+				} else {
+					dueLive = append(dueLive, scheduledAction{machineID: t.Machine, action: t.Action})
+					addEvent(s, m.Name, t.Action, "SCHEDULE DUE · QUEUEING", now)
+				}
+			}
+			return nil
+		})
+		for _, m := range e.st.Machines {
+			if m.Demo {
+				e.resetRuntimeAnchorLocked(m.ID, now)
+			}
+		}
+	}
+	for _, a := range e.st.Accounts {
+		if !a.Demo && a.Enabled && !e.busy[a.ID] && e.keys[a.ID] != "" && !now.Before(a.Next) {
+			e.busy[a.ID] = true
+			e.wg.Add(1)
+			go e.poll(a.ID, e.keys[a.ID])
+		}
+	}
+	e.mu.Unlock()
+	for _, scheduled := range dueLive {
+		if err := e.QueueAction(scheduled.machineID, scheduled.action); err != nil {
+			e.mu.Lock()
+			_ = e.change(func(s *State) error {
+				addEvent(s, scheduled.machineID, scheduled.action, "SCHEDULE FAILED · "+err.Error(), time.Now().UTC())
+				return nil
+			})
+			e.mu.Unlock()
+		}
+	}
+}
+
+func RuntimeSource(m Machine, from, to time.Time) string {
+	seen := map[string]bool{}
+	for _, session := range m.Sessions {
+		if session.End.After(from) && session.Start.Before(to) {
+			source := session.Source
+			if source == "" {
+				source = "poll observation"
+			}
+			seen[source] = true
+		}
+	}
+	if len(seen) == 0 {
+		if m.Demo {
+			return "simulation"
+		}
+		return "unknown"
+	}
+	if len(seen) > 1 {
+		return "mixed"
+	}
+	for source := range seen {
+		return source
+	}
+	return "unknown"
+}
+
+func Export(w io.Writer, s State, from, to time.Time) error {
+	c := csv.NewWriter(w)
+	_ = c.Write([]string{"account_id", "account", "machine_id", "provider_machine_id", "machine", "demo", "period_start_utc", "period_end_utc", "observed_seconds", "confidence", "source"})
+	for _, m := range s.Machines {
+		confidence := Confidence(m)
+		_ = c.Write([]string{m.Account, csvSafe(accountName(s, m.Account)), m.ID, m.ProviderID, csvSafe(m.Name), fmt.Sprint(m.Demo), from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339), fmt.Sprint(int64(TotalAt(m, from, to, true) / time.Second)), confidence})
+	}
+	c.Flush()
+	return c.Error()
+}
+func csvSafe(s string) string {
+	t := strings.TrimLeft(s, " \t\r\n")
+	if len(t) > 0 && strings.ContainsRune("=+-@", rune(t[0])) || strings.HasPrefix(s, "\t") || strings.HasPrefix(s, "\r") {
+		return "'" + s
+	}
+	return s
+}
+func Filter(s State, query, state string, live bool) []Machine {
+	var out []Machine
+	for _, m := range s.Machines {
+		if m.Demo != !live {
+			continue
+		}
+		if state != "ALL" && m.State != state {
+			continue
+		}
+		if strings.Contains(strings.ToLower(m.Name+" "+accountName(s, m.Account)+" "+m.State+" "+m.Health+" "+m.ProviderID), strings.ToLower(query)) {
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Backup delegates to the platform SQLite online-backup implementation.
+func (e *Engine) Backup(path string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	bs, ok := e.store.(interface{ Backup(string) error })
+	if !ok {
+		return fmt.Errorf("database backup is not supported by this store")
+	}
+	return bs.Backup(path)
+}
+
+// Export writes a consistent snapshot, extending open running intervals with the in-process monotonic clock.
+func (e *Engine) Export(w io.Writer, from, to time.Time) error {
+	e.mu.Lock()
+	s := clone(e.st)
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if m.State == "RUNNING" && !m.Uncertain && len(m.Sessions) > 0 {
+			last := &m.Sessions[len(m.Sessions)-1]
+			elapsed := e.runtimeBase[m.ID]
+			if anchor, ok := e.runtimeAnchor[m.ID]; ok {
+				elapsed += time.Since(anchor)
+			}
+			if elapsed >= 0 {
+				last.End = last.Start.Add(elapsed)
+			}
+		}
+	}
+	e.mu.Unlock()
+	return Export(w, s, from, to)
+}
+
+// Restore applies a validated SQLite backup. The engine must be idle so no in-flight
+// poll or provider operation can write into the restored database concurrently.
+func (e *Engine) Restore(path string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return fmt.Errorf("application is closing")
+	}
+	if len(e.busy) > 0 || len(e.machineBusy) > 0 {
+		return fmt.Errorf("wait for account synchronization and lifecycle operations to finish before restoring")
+	}
+	for _, op := range e.st.Operations {
+		if activeOperation(op.State) {
+			return fmt.Errorf("reconcile or finish pending operations before restoring")
+		}
+	}
+	rs, ok := e.store.(interface{ Restore(string) (State, error) })
+	if !ok {
+		return fmt.Errorf("database restore is not supported by this store")
+	}
+	next, err := rs.Restore(path)
+	if err != nil {
+		return err
+	}
+	if next.Poll < 5 || next.Poll > 120 {
+		return fmt.Errorf("restored database has an invalid polling interval")
+	}
+	purgeDemoState(&next)
+	now := time.Now().UTC()
+	e.keys = map[string]string{}
+	e.busy = map[string]bool{}
+	e.machineBusy = map[string]bool{}
+	e.runtimeBase = map[string]time.Duration{}
+	e.runtimeAnchor = map[string]time.Time{}
+	for i := range next.Accounts {
+		a := &next.Accounts[i]
+		if cs, ok := e.store.(CredentialStore); ok {
+			key, loadErr := cs.LoadCredential(a.ID)
+			if loadErr == nil && key != "" {
+				e.keys[a.ID] = key
+			}
+		}
+		if !a.Enabled {
+			a.Health = "Disabled"
+		} else if e.keys[a.ID] != "" {
+			a.Health = "Reconnecting"
+			a.Next = now
+		} else {
+			a.Health = "Reconnect required"
+		}
+	}
+	for i := range next.Machines {
+		m := &next.Machines[i]
+		m.Uncertain = true
+		if ai := accountIndex(&next, m.Account); ai >= 0 && !next.Accounts[ai].Enabled {
+			m.Health = "Account disabled"
+		} else if e.keys[m.Account] != "" {
+			m.Health = "Reconnecting"
+		} else {
+			m.Health = "Reconnect required"
+		}
+	}
+	for i := range next.Operations {
+		if activeOperation(next.Operations[i].State) {
+			next.Operations[i].State = "INTERRUPTED"
+			next.Operations[i].Error = "Restored from backup; reconcile provider state before retrying."
+			next.Operations[i].UpdatedAt = now
+		}
+	}
+	next.Events = append([]Event{{At: now, Machine: "Application", Action: "Restore database", Result: "RESTORED FROM BACKUP · PROVIDER STATES MARKED UNCERTAIN"}}, next.Events...)
+	e.st = next
+	for i := range e.st.Machines {
+		e.resetRuntimeAnchorLocked(e.st.Machines[i].ID, now)
+	}
+	if err := e.store.Save(e.st); err != nil {
+		e.err = "Restored database but could not persist reconciliation markers: " + err.Error()
+		return err
+	}
+	e.err = ""
+	return nil
+}

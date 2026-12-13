@@ -1,0 +1,31 @@
+InstaBox Control Center v0.7.0 validation
+
+PASS: go test ./internal/core ./internal/sshconfig
+PASS: go test -race ./internal/core ./internal/sshconfig
+PASS: go vet ./internal/core ./internal/sshconfig
+PASS: direct SSH connection API mock (workspace API key, publicKey, Idempotency-Key, certificate, expiry and host trust)
+PASS: SSH config and host-CA managed-block preservation tests
+PASS: account-scoped provider metrics request mock and since query
+PASS: account-scoped workspace usage API mock
+PASS: daily/weekly schedule validation and persistence tests
+PASS: DST spring-forward nonexistent time is skipped
+PASS: DST fall-back repeated wall-clock time uses only first occurrence
+PASS: recurring schedule advances and persists next run after execution
+PASS: Windows x64 cross-compilation with CGO_ENABLED=0
+PASS: PE32+ Windows GUI executable format
+PASS: embedded application icon resource retained
+
+NOT VERIFIED: physical Windows 11 GUI rendering and per-monitor DPI behavior
+NOT VERIFIED: first-run automatic SQLite backup at runtime on Windows (compiled; requires Windows acceptance)
+NOT VERIFIED: Windows OpenSSH key generation, certificate installation and `ssh <alias>` against the user's live workspace
+NOT VERIFIED: live InstaBox metrics and usage response data across machine templates/plans
+NOT VERIFIED: real scheduled pause/resume execution against a provider account
+NOT VERIFIED: 72-hour soak and stated RAM/CPU targets
+
+Provider references:
+- https://instabox.sh/docs/api/ssh (POST /v1/machines/{id}/connections; publicKey; Idempotency-Key; certificate and host trust response)
+- https://instabox.sh/docs/api/machines (GET /v1/machines/{id}/metrics; machine read scope)
+- https://instabox.sh/docs/api/account (GET /v1/usage; account usage and limits; machines:read scope)
+- https://instabox.sh/terms (do not use recurring actions or artificial activity to bypass idle suspension or maximum-runtime limits)
+
+TOOLING NOTE: Core/SSH package vet is clean. Cross-target `go vet` over Win32/SQLite syscall files reports existing intentional unsafe.Pointer conversions used for native API calls; the Windows x64 build itself succeeds.

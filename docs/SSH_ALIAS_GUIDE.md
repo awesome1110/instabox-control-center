@@ -1,0 +1,34 @@
+# SSH aliases — v0.7.0
+
+The Control Center generates standard Windows OpenSSH aliases using InstaBox's direct API. It does not invoke the InstaBox CLI and does not read or switch a global CLI login.
+
+## Prerequisites
+
+- Windows OpenSSH Client, including `ssh.exe` and `ssh-keygen.exe`.
+- A connected InstaBox workspace API key with `machines:write` scope.
+
+## Generate an alias
+
+1. Open **SSH aliases**.
+2. Select a real provider-backed machine.
+3. Enter a local alias such as `myvps1`.
+4. Click **Generate / update alias**.
+5. The application creates or reuses an Ed25519 key pair dedicated to that workspace, then calls `POST /v1/machines/{id}/connections` with that workspace's API key, the public key and an idempotency key.
+6. The application saves the short-lived user certificate, adds provider host-CA trust to a marked `known_hosts` block, and writes a managed Host block in `%USERPROFILE%\.ssh\config`.
+
+Then run:
+
+```powershell
+ssh myvps1
+```
+
+## Certificate renewal
+
+Certificates are refreshed directly through the selected workspace API key after a provider-verified resume. You can also select a machine and click **Refresh certificate**. No global CLI account is involved.
+
+## Security
+
+- Each workspace has a distinct local Ed25519 key pair. Private keys remain in the user's `.ssh` directory.
+- API keys remain in Windows Credential Manager and are never written to SSH config, known_hosts or SQLite.
+- Only app-managed SSH config and host-CA blocks are replaced or removed; unrelated user entries are preserved.
+- Treat private keys, user certificates and SSH config as access material.
