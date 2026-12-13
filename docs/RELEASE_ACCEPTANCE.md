@@ -1,9 +1,9 @@
-# v1.0.1 Release Acceptance Checklist
+# v1.0.2 Release Acceptance Checklist
 
 Run these checks on the target Windows 11 machine before treating this release candidate as production-certified.
 
 ## Installation and startup
-- [ ] Launch `InstaBoxControlCenter_v1.0.1.exe` from a normal user profile.
+- [ ] Launch `InstaBoxControlCenter_v1.0.2.exe` from a normal user profile.
 - [ ] Confirm no Go/Rust/Visual Studio/Node/Python runtime is needed.
 - [ ] Enable Run at Windows startup; sign out/in and verify it launches once.
 - [ ] Enable Start minimized; verify tray behavior and restore/exit behavior.
@@ -11,6 +11,9 @@ Run these checks on the target Windows 11 machine before treating this release c
 
 ## Display and accessibility
 - [ ] Confirm sidebar navigation labels are visible with initial neutral keyboard focus; Tab/Shift+Tab focus rings must not obscure text.
+- [ ] Confirm every navigation icon is centered against its label at 100%, 125%, 150% and 200% scaling.
+- [ ] Inspect page-title icons, workspace cards, cooldown notices, SSH panels and machine rows for consistent icon/text vertical alignment.
+- [ ] Resize between expanded and collapsed navigation and verify icon slots remain centered without clipping.
 - [ ] Inspect Workspace Usage with no accounts, one account not loaded, loading, API error, empty provider response and populated metrics.
 - [ ] Test 100%, 125%, 150% and 200% Windows display scaling.
 - [ ] Move between monitors with different DPI settings.

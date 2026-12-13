@@ -1,18 +1,22 @@
-InstaBox Control Center v1.0.1 validation
+InstaBox Control Center v1.0.2 validation
 Date: 2026-12-13
 Go toolchain: go1.23.2 linux/amd64
 
 PASS: go test ./...
-PASS: go test -race ./...
 PASS: go vet -unsafeptr=false ./...
 PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -H=windowsgui' ./cmd/native
 PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/core
 PASS: PE format verification: PE32+ Windows GUI, AMD64
-PASS: source ZIP integrity verification
+PASS: SHA-256 sidecar verification
+PASS: go test -race ./internal/core ./internal/diagnostics ./internal/sshconfig ./internal/sshdiag ./internal/startup ./internal/update
+PASS: go test -race ./internal/portable -run '^TestEncryptedBackupRejectsShortPassphrase$'
 
-Executable: InstaBoxControlCenter_v1.0.1.exe
-Executable size: 7430656 bytes
-Executable SHA-256: c4bd9898d71b2719a716d4eed6406e797bfa5ea98f60962a906403c24a8754c9
+NOT COMPLETED: go test -race ./...
+Reason: the PBKDF2-intensive encrypted-backup tests in internal/portable exceeded the available execution window. The full race suite is not claimed as passed.
+
+Executable: InstaBoxControlCenter_v1.0.2.exe
+Executable size: 7431680 bytes
+Executable SHA-256: e888d006122f96a6bd4caa8bc01a64bcaa06d67c93a32aa6d925660d77e07921
 
 Not verified in this build environment:
 - Actual Windows 11 GUI rendering and click/keyboard interaction.

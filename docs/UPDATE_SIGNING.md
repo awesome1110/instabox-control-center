@@ -14,7 +14,7 @@ The application verifies release manifests with an embedded Ed25519 public key a
 Create a JSON file similar to `tools/release-manifest.example.json`. Set the actual HTTPS artifact URL, SHA-256, version, channel and publication time.
 
 ```powershell
-Get-FileHash .\InstaBoxControlCenter_v1.0.1.exe -Algorithm SHA256
+Get-FileHash .\InstaBoxControlCenter_v1.0.2.exe -Algorithm SHA256
 ```
 
 ## Sign the manifest
@@ -38,7 +38,7 @@ The script calls `go run ./cmd/signmanifest`. The signer validates the manifest 
 4. Click **Check signed update**.
 5. Download the artifact from the signed manifest and use **Verify downloaded EXE** to check its SHA-256 before installing.
 
-The application intentionally does not silently overwrite the running EXE. Updates are user-confirmed/manual in v1.0.1.
+The application intentionally does not silently overwrite the running EXE. Updates are user-confirmed/manual in v1.0.2.
 
 Embedded public-key PEM SHA-256 fingerprint:
 

@@ -909,8 +909,21 @@ func (a *UI) roundBox(x, y, w, h, radius int, fill, border uint32) {
 func (a *UI) panel(x, y, w, h int) {
 	a.roundBox(x, y, w, h, 12, a.palette.panel, a.palette.edge)
 }
-func (a *UI) glyph(x, y, size int, code rune, color uint32) {
+
+// glyphCentered draws every Segoe MDL2 icon inside the same logical bounds used
+// by its companion text. The previous helper added an implicit size+8 drawing
+// rectangle to a caller-supplied top-left coordinate; that made icons sit lower
+// than labels in navigation rows and content cards. Explicit slots make the
+// alignment deterministic at every DPI and user scaling factor.
+func (a *UI) glyphCentered(x, y, w, h, size int, code rune, color uint32) {
+	if w <= 0 || h <= 0 {
+		return
+	}
 	fontSize := max(1, a.px(size))
+	maxFontSize := max(1, a.px(h)-a.px(4))
+	if fontSize > maxFontSize {
+		fontSize = maxFontSize
+	}
 	key := fmt.Sprintf("glyph/%d", fontSize)
 	f := a.fonts[key]
 	if f == 0 {
@@ -920,8 +933,9 @@ func (a *UI) glyph(x, y, size int, code rune, color uint32) {
 	old := call(g, "SelectObject", a.dc, f)
 	call(g, "SetBkMode", a.dc, 1)
 	call(g, "SetTextColor", a.dc, rgb(color))
-	r := rect{int32(a.px(x)), int32(a.px(y)), int32(a.px(x + size + 8)), int32(a.px(y + size + 8))}
-	call(u, "DrawTextW", a.dc, W(string(code)), ^uintptr(0), P(unsafe.Pointer(&r)), 0x20|0x4|0x800|0x8000)
+	r := rect{int32(a.px(x)), int32(a.px(y)), int32(a.px(x + w)), int32(a.px(y + h))}
+	// DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+	call(u, "DrawTextW", a.dc, W(string(code)), ^uintptr(0), P(unsafe.Pointer(&r)), 0x1|0x20|0x4|0x800|0x8000)
 	call(g, "SelectObject", a.dc, old)
 }
 func fillRoundRectDC(dc uintptr, x, y, w, h, radius int, fill, border uint32) {
@@ -1134,7 +1148,7 @@ func (a *UI) render() {
 	}
 	a.box(0, 0, sidebarW, a.h, p.side)
 	a.box(sidebarW-1, 0, 1, a.h, p.edge)
-	a.glyph(20, 19, 27, 0xE753, p.accent)
+	a.glyphCentered(12, 16, 36, 34, 25, 0xE753, p.accent)
 	if sidebarW > 100 {
 		a.text(55, 18, 150, 32, 22, true, p.fg, "INSTABOX")
 		if a.h >= 560 {
@@ -1182,7 +1196,7 @@ func (a *UI) render() {
 		if a.page == v {
 			iconColor = p.accent
 		}
-		a.glyph(21, y+max(2, (rowH-17)/2), 17, item.glyph, iconColor)
+		a.glyphCentered(12, y, 32, rowH-2, 17, item.glyph, iconColor)
 		if sidebarW > 100 {
 			a.text(49, y, sidebarW-61, rowH-2, 12, a.page == v, p.fg, v)
 		}
@@ -1200,7 +1214,7 @@ func (a *UI) render() {
 	a.box(sidebarW, 0, a.w-sidebarW, 55, p.side)
 	a.text(x, 0, max(120, ww-270), 55, 13, true, p.muted, "Infrastructure / "+a.page)
 	a.statusPill(a.w-238, 11, 214, 33, "LIVE WRITES ENABLED", p.green)
-	a.glyph(x, 75, 25, pageGlyph(a.page), p.accent)
+	a.glyphCentered(x, 70, 30, 44, 25, pageGlyph(a.page), p.accent)
 	a.text(x+38, 70, ww-38, 44, 28, true, p.fg, a.page)
 	scopeText := "Live provider inventory · Lifecycle controls enabled · Runtime is application-tracked, not provider billing"
 	a.text(x, 117, ww, 24, 12, false, p.muted, scopeText)
@@ -1898,7 +1912,7 @@ func (a *UI) workspaceUsage(s core.State, x, y, w int) {
 	y += 38
 	if len(s.Accounts) == 0 {
 		a.panel(x, y, w, 154)
-		a.glyph(x+18, y+20, 30, 0xE77B, p.accent)
+		a.glyphCentered(x+14, y+14, 38, 28, 25, 0xE77B, p.accent)
 		a.text(x+64, y+14, w-82, 28, 18, true, p.fg, "Connect a workspace to get started")
 		a.text(x+64, y+48, w-82, 52, 12, false, p.muted, "Usage is fetched directly from InstaBox. No sample values or estimated quotas are shown.")
 		a.button(x+64, y+104, 164, 34, "Open Accounts", true, func() { a.page = "Accounts"; a.scroll = 0 })
@@ -1913,7 +1927,7 @@ func (a *UI) workspaceUsage(s core.State, x, y, w int) {
 			break
 		}
 		a.panel(x, y, w, 68)
-		a.glyph(x+14, y+18, 25, 0xE77B, p.accent)
+		a.glyphCentered(x+10, y+8, 34, 46, 23, 0xE77B, p.accent)
 		nameW := max(120, w-390)
 		a.text(x+52, y+8, nameW, 24, 14, true, p.fg, ac.Name)
 		workspace := ac.Workspace
@@ -2082,12 +2096,12 @@ func (a *UI) processCooldownReady() {
 func (a *UI) cooldownManager(s core.State, x, y, w int) {
 	p := a.palette
 	a.panel(x, y, w, 105)
-	a.glyph(x+15, y+22, 30, 0xE787, p.accent)
+	a.glyphCentered(x+10, y+9, 38, 26, 25, 0xE787, p.accent)
 	a.text(x+57, y+9, w-72, 26, 18, true, p.fg, "Provider runtime cooldowns")
 	a.text(x+57, y+39, w-72, 56, 12, false, p.muted, "Cooldown expiry comes from InstaBox (cooldownUntil or a machine_cooldown retry-after response). The 120-minute figure is an initial Free-plan run cap, not a fixed timer; provider limits can grow with actual use up to 480 minutes.")
 	y += 117
 	a.roundBox(x, y, w, 57, 8, p.panel, p.edge)
-	a.glyph(x+13, y+14, 22, 0xE946, p.amber)
+	a.glyphCentered(x+8, y+5, 30, 48, 20, 0xE946, p.amber)
 	a.text(x+44, y+5, w-56, 48, 11, false, p.amber, "Compliance: no automatic resume API calls or repeated pause/resume cycles are issued to reset max runtime. Auto-connect is a one-shot SSH connection requested by you and launched only after the provider-reported cooldown ends.")
 	y += 69
 	var machines []core.Machine
@@ -2921,7 +2935,7 @@ func (a *UI) settings(s core.State, x, y, w int) {
 func (a *UI) sshAliases(s core.State, x, y, w int) {
 	p := a.palette
 	a.panel(x, y, w, 92)
-	a.glyph(x+16, y+22, 34, 0xE756, p.accent)
+	a.glyphCentered(x+10, y+9, 42, 28, 28, 0xE756, p.accent)
 	a.text(x+62, y+9, w-78, 28, 18, true, p.fg, "Connect with a short SSH name")
 	a.text(x+62, y+39, w-78, 44, 12, false, p.muted, "Create aliases such as ssh myvps1. The app obtains short-lived certificates directly with the selected workspace API key; no global CLI login is used.")
 	y += 105
@@ -2942,19 +2956,19 @@ func (a *UI) sshAliases(s core.State, x, y, w int) {
 	_, keygenErr := sshdiag.FindOpenSSH("ssh-keygen")
 	if keygenErr != nil {
 		a.roundBox(x, y, w, 48, 8, 0x3A2D1E, 0x76552C)
-		a.glyph(x+12, y+12, 20, 0xE7BA, p.amber)
+		a.glyphCentered(x+8, y, 28, 48, 18, 0xE7BA, p.amber)
 		a.text(x+42, y, w-52, 48, 11, false, p.amber, "Windows OpenSSH Client (including ssh-keygen) is required to create the account-specific SSH key pair.")
 		y += 58
 	}
 	if _, err := sshdiag.FindOpenSSH("ssh"); err != nil {
 		a.roundBox(x, y, w, 42, 8, 0x3A2D1E, 0x76552C)
-		a.glyph(x+12, y+10, 19, 0xE756, p.amber)
+		a.glyphCentered(x+8, y, 28, 42, 17, 0xE756, p.amber)
 		a.text(x+42, y, w-52, 42, 11, false, p.amber, "Windows OpenSSH Client not found. Install the optional OpenSSH Client Windows capability to run ssh myvps1.")
 		y += 50
 	}
 	if len(s.Machines) == 0 {
 		a.panel(x, y, w, 104)
-		a.glyph(x+17, y+23, 28, 0xE964, p.muted)
+		a.glyphCentered(x+10, y+10, 38, 28, 22, 0xE964, p.muted)
 		a.text(x+58, y+10, w-72, 28, 16, true, p.fg, "No VPS machines to configure")
 		a.text(x+58, y+42, w-72, 48, 12, false, p.muted, "Connect an InstaBox account and synchronize its real inventory. SSH aliases are created only for provider-returned machines.")
 		return
@@ -2985,7 +2999,7 @@ func (a *UI) sshAliases(s core.State, x, y, w int) {
 		if selected {
 			a.roundBox(x+7, rowY, w-14, 35, 6, p.selected, p.selected)
 		}
-		a.glyph(x+15, rowY+8, 17, 0xE964, p.accent)
+		a.glyphCentered(x+8, rowY, 28, 35, 17, 0xE964, p.accent)
 		a.text(x+43, rowY, w/3-40, 35, 12, true, p.fg, m.Name)
 		aliasLabel := "No alias"
 		if m.SSHAlias != "" {

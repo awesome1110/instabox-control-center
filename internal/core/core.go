@@ -22,7 +22,7 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "1.0.1"
+const Version = "1.0.2"
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string

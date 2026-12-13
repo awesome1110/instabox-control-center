@@ -1,11 +1,11 @@
 {
   "product": "InstaBox Control Center",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "channel": "stable",
   "os": "windows",
   "arch": "amd64",
-  "url": "https://downloads.example.com/InstaBoxControlCenter_v1.0.1.exe",
+  "url": "https://downloads.example.com/InstaBoxControlCenter_v1.0.2.exe",
   "sha256": "REPLACE_WITH_64_HEX_CHARACTERS_FROM_GET_FILEHASH",
-  "notes": "InstaBox Control Center v1.0.1 release.",
+  "notes": "InstaBox Control Center v1.0.2 release.",
   "publishedAt": "2026-12-13T00:00:00Z"
 }

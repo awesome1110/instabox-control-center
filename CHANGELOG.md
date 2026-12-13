@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.2 — icon and typography alignment
+
+### Visual refinements
+- Replaced implicit icon drawing bounds with explicit icon slots aligned to the exact text bounds.
+- Centered Segoe MDL2 icons horizontally and vertically in navigation, page headers, workspace cards, cooldown notices, SSH setup panels and machine rows.
+- Normalized icon sizing within short controls so glyphs do not clip at compact window heights or high DPI.
+- Kept text and icon layout responsive to the existing DPI and user-scale settings.
+- Preserved dark, light and Windows high-contrast palettes, keyboard focus, live-write authorization and all VPS workflows.
+
+### Validation boundary
+- Go unit tests, race tests, static analysis and Windows x64 cross-compilation are required for this patch.
+- The native Windows UI must still be visually checked on the target Windows machine at multiple display scales and window sizes.
+
 ## v1.0.1 — UI consistency and live-write startup behavior
 
 ### Visual fixes

@@ -1,10 +1,10 @@
-# InstaBox Control Center v1.0.1
+# InstaBox Control Center v1.0.2
 
 A portable Windows x64 desktop application for managing multiple InstaBox workspaces, real VPS inventory, lifecycle operations, SSH aliases, runtime/cooldown information, scheduling, encrypted migration backups and fleet diagnostics.
 
 ## Release status
 
-**v1.0.1 maintenance release.** The source and Windows x64 executable compile successfully and the automated test, race and static-analysis suites pass in the build environment. The final release still requires the Windows acceptance checks in `docs/RELEASE_ACCEPTANCE.md`, including live provider API/SSH checks and the 72-hour soak test. Do not interpret a successful cross-compile as proof of live account connectivity.
+**v1.0.2 visual-alignment maintenance release.** The full Go unit-test suite, static analysis, Windows x64 GUI build, PE verification and Windows core test-binary cross-compilation pass. Race checks pass for the non-cryptographic packages and the portable-backup passphrase-validation test; the full race suite was not completed because the PBKDF2-intensive encrypted-backup tests exceeded the available execution window. The final release still requires the Windows acceptance checks in `docs/RELEASE_ACCEPTANCE.md`, including live provider API/SSH checks and the 72-hour soak test. Do not interpret a successful cross-compile as proof of live account connectivity.
 
 ## Architecture
 
@@ -45,9 +45,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 
 The build creates:
 
-- `dist\InstaBoxControlCenter_v1.0.1.exe`
+- `dist\InstaBoxControlCenter_v1.0.2.exe`
 - `dist\InstaBoxControlCenter.exe` (same build, stable filename)
-- `dist\InstaBoxControlCenter_v1.0.1.exe.sha256`
+- `dist\InstaBoxControlCenter_v1.0.2.exe.sha256`
 - `dist\instabox-control-center.ico` and `.png`
 
 Run `scripts\verify-package.ps1` to verify the PE header and x64 machine type.
@@ -59,7 +59,7 @@ go test ./...
 go vet ./...
 ```
 
-The delivered build was checked with `go test -race ./...` in the development environment. Race testing is not part of the `CGO_ENABLED=0` Windows cross-build.
+Race checks completed for `internal/core`, `internal/diagnostics`, `internal/sshconfig`, `internal/sshdiag`, `internal/startup`, `internal/update` and the portable-backup passphrase-validation test. The full race run, including PBKDF2-intensive encrypted-backup round-trip tests, exceeded the available execution window and is not claimed as passed.
 
 ## First launch safety
 
@@ -88,4 +88,4 @@ The application data directory is under the current Windows user's Local AppData
 - Configure and host an HTTPS update manifest signed by the private key corresponding to the embedded public key.
 - Authenticode signing and an optional Windows background service/Named Pipe IPC are not included in this build.
 
-See `docs/PRODUCT_REQUIREMENTS_v1.0.1.md`, `docs/V1.0.1_IMPLEMENTATION_STATUS.md`, `docs/UI_STYLE_AUDIT_v1.0.1.md` and `docs/RELEASE_ACCEPTANCE.md`.
+See `docs/USER_GUIDE_V1.0.2.md`, `docs/PRODUCT_REQUIREMENTS_v1.0.2.md`, `docs/V1.0.2_IMPLEMENTATION_STATUS.md`, `docs/UI_STYLE_AUDIT_v1.0.2.md` and `docs/RELEASE_ACCEPTANCE.md`.
