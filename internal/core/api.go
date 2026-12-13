@@ -2,14 +2,17 @@ package core
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +21,8 @@ type API struct {
 	base       string
 	client     *http.Client
 	longClient *http.Client
+	rateMu     sync.Mutex
+	rateLimits map[string]time.Time // keyed by a SHA-256 digest of the workspace key, never the key itself
 }
 
 type RemoteMachine struct {
@@ -153,13 +158,91 @@ func NewAPI() *API {
 		base:       "https://api.instabox.sh/v1",
 		client:     &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
 		longClient: &http.Client{Timeout: 40 * time.Second, CheckRedirect: noRedirect},
+		rateLimits: map[string]time.Time{},
 	}
 }
 
 func (a *API) request(key, method, path string, body any, idem string, out any) error {
 	return a.requestWithClient(a.client, key, method, path, body, idem, out)
 }
+
+func (a *API) throttleKey(key string) string {
+	h := sha256.Sum256([]byte(key))
+	return string(h[:])
+}
+
+func (a *API) RateLimitUntil(key string) time.Time {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	return a.rateLimits[a.throttleKey(key)]
+}
+
+func (a *API) recordRateLimit(key string, delay time.Duration) time.Time {
+	if delay <= 0 {
+		delay = 15 * time.Second
+	}
+	until := time.Now().UTC().Add(delay)
+	a.rateMu.Lock()
+	k := a.throttleKey(key)
+	if old := a.rateLimits[k]; old.After(until) {
+		until = old
+	}
+	a.rateLimits[k] = until
+	a.rateMu.Unlock()
+	return until
+}
+
+func (a *API) clearRateLimit(key string) {
+	a.rateMu.Lock()
+	delete(a.rateLimits, a.throttleKey(key))
+	a.rateMu.Unlock()
+}
+
 func (a *API) requestWithClient(client *http.Client, key, method, path string, body any, idem string, out any) error {
+	safeRead := method == http.MethodGet || method == http.MethodHead
+	for attempt := 0; ; attempt++ {
+		if until := a.RateLimitUntil(key); until.After(time.Now().UTC()) {
+			remaining := time.Until(until)
+			if !safeRead || remaining > 2*time.Second || attempt >= 2 {
+				return &APIError{Status: http.StatusTooManyRequests, Code: "rate_limited", Message: "workspace rate limit is active", RetryAfter: remaining}
+			}
+			time.Sleep(remaining)
+		}
+		err := a.requestOnce(client, key, method, path, body, idem, out)
+		if err == nil {
+			a.clearRateLimit(key)
+			return nil
+		}
+		var ae *APIError
+		if errors.As(err, &ae) {
+			if ae.Status == http.StatusTooManyRequests {
+				originalRetryAfter := ae.RetryAfter
+				until := a.recordRateLimit(key, originalRetryAfter)
+				if originalRetryAfter <= 0 {
+					ae.RetryAfter = time.Until(until)
+				}
+				if safeRead && attempt < 2 && ae.RetryAfter > 0 && ae.RetryAfter <= 2*time.Second {
+					continue
+				}
+				return ae
+			}
+			if safeRead && attempt < 2 && (ae.Retryable || ae.Status == 502 || ae.Status == 503 || ae.Status == 504) {
+				delay := 250*time.Millisecond*time.Duration(1<<attempt) + time.Duration(rand.Intn(250))*time.Millisecond
+				time.Sleep(delay)
+				continue
+			}
+			return ae
+		}
+		if safeRead && attempt < 2 && strings.Contains(err.Error(), "network/TLS error") {
+			delay := 250*time.Millisecond*time.Duration(1<<attempt) + time.Duration(rand.Intn(250))*time.Millisecond
+			time.Sleep(delay)
+			continue
+		}
+		return err
+	}
+}
+
+func (a *API) requestOnce(client *http.Client, key, method, path string, body any, idem string, out any) error {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)

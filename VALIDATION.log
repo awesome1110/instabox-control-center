@@ -1,28 +1,25 @@
-InstaBox Control Center v0.8.0 validation
+InstaBox Control Center v0.9.2 validation
 
-PASS: go test ./internal/core ./internal/sshconfig
+PASS: go test ./... (core, portable backup, SSH config, startup)
 PASS: go test -race ./internal/core ./internal/sshconfig
-PASS: go vet ./internal/core ./internal/sshconfig
-PASS: provider cooldownUntil parsing from top-level machine response
-PASS: provider cooldownUntil parsing from nested runtime response
-PASS: machine_cooldown 409 parsing including cooldownUntil and retryAfterSeconds
-PASS: retry-after fallback parsing
-PASS: cooldown remaining display formatting
-PASS: cooldown expiry notification and one-shot SSH readiness emitted exactly once
-PASS: one-shot SSH reconnect can be armed before the next provider cooldown
-PASS: one-shot SSH reconnect cancellation
-PASS: provider cooldown metadata persists from inventory
-PASS: manual Resume is blocked while provider-reported cooldown is active
-PASS: Resume API 409 machine_cooldown is stored as a COOLDOWN operation and provider expiry is persisted
-PASS: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 cross-compilation
+PASS: selected encrypted-backup tests under race detector (round-trip and last-known-good preservation)
+PASS: go vet ./...
+PASS: Windows x64 GUI cross-compilation (GOOS=windows GOARCH=amd64 CGO_ENABLED=0)
+PASS: Windows test-binary cross-compilation for core, portable backup and startup packages
+PASS: startup recovery regression: legacy v0.9.1 ambiguous operation is reconciled read-only after restart
+PASS: ambiguous operation recovery sends zero lifecycle POST requests
+PASS: provider target state completes interrupted operation through read-only verification
+PASS: provider operation ID is recovered from machine detail and checked
+PASS: explicit NOT_APPLIED resolution requires fresh provider state
+PASS: per-workspace HTTP 429 rate-limit state blocks only the affected workspace
+PASS: encrypted backup temporary file is authenticated and validated before promotion
+PASS: failed backup export preserves the previous known-good backup
+PASS: backup inspection authenticates/decrypts and validates restore preview contents
 PASS: PE32+ Windows GUI x64 executable format
-PASS: Windows resource directory is present in the executable
 
-NOT VERIFIED: physical Windows 11 GUI rendering and DPI behavior
-NOT VERIFIED: live machine inventory cooldownUntil response shape on the user's workspace
-NOT VERIFIED: live 409 machine_cooldown response shape and Retry-After behavior
-NOT VERIFIED: certificate refresh and SSH connection against a real VPS after cooldown
-NOT VERIFIED: Windows Credential Manager / OpenSSH runtime behavior
-NOT VERIFIED: 72-hour soak and resource usage targets
+NOT VERIFIED: physical Windows 11 GUI rendering and startup sign-in behavior
+NOT VERIFIED: Windows Credential Manager and clean-profile migration restore acceptance
+NOT VERIFIED: live InstaBox operation recovery and HTTP 429 behavior against a real workspace
+NOT VERIFIED: live SSH/cooldown flows and 72-hour soak testing
 
-Compliance design: no automatic resume API calls, no synthetic pings/activity leases, no retry loop, and no automatic re-arming. The optional feature launches one user-armed SSH connection attempt only after the provider-reported cooldown ends.
+NOTE: `go test -race ./...` exceeded the 120-second test budget due to the PBKDF2-heavy backup suite; core/SSH race tests and selected backup race tests passed separately. This is not reported as a full race-suite pass.

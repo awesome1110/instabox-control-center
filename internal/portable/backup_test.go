@@ -1,0 +1,151 @@
+package portable
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"instabox.local/controlcenter/internal/core"
+)
+
+func fixture() Bundle {
+	key := "secret-api-key"
+	h := sha256.Sum256([]byte(key))
+	accountID := "acct-" + hex.EncodeToString(h[:12])
+	return Bundle{
+		Format: Format, Schema: Schema, AppVersion: "0.9.1", CreatedAt: time.Now().UTC(),
+		Snapshot: core.PortableSnapshot{
+			State:       core.State{Poll: 15, Light: true, Accounts: []core.Account{{ID: accountID, Name: "Production"}}},
+			Credentials: map[string]string{accountID: key},
+			SSHKeys:     map[string]core.SSHKeyMaterial{accountID: {Private: []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----"), Public: []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey")}},
+		},
+		UI: UISettings{Scale: 1.25, NotificationsEnabled: true, StartupEnabled: true, StartMinimized: true},
+	}
+}
+
+func TestEncryptedBackupRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migration.ibccbackup")
+	want := fixture()
+	if err := WriteFile(path, want, "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(path, "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte("secret-api-key"))
+	accountID := "acct-" + hex.EncodeToString(hash[:12])
+	if got.Format != Format || got.Schema != Schema || got.Snapshot.Credentials[accountID] != "secret-api-key" || !bytes.Contains(got.Snapshot.SSHKeys[accountID].Private, []byte("BEGIN OPENSSH PRIVATE KEY")) || got.UI.Scale != 1.25 || !got.UI.StartupEnabled || !got.UI.StartMinimized {
+		t.Fatalf("round-trip lost backup data: %+v", got)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() < 52 {
+		t.Fatalf("encrypted backup is unexpectedly small: %d", info.Size())
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(contents, []byte("secret-api-key")) || bytes.Contains(contents, []byte("private-key")) {
+		t.Fatal("backup leaked credentials or SSH private material in plaintext")
+	}
+}
+
+func TestEncryptedBackupRejectsWrongPassphraseAndTampering(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migration.ibccbackup")
+	if err := WriteFile(path, fixture(), "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(path, "incorrect horse battery staple"); err == nil {
+		t.Fatal("wrong passphrase accepted")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 0xff
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(path, "correct horse battery staple"); err == nil {
+		t.Fatal("tampered backup accepted")
+	}
+}
+
+func TestEncryptedBackupRejectsShortPassphrase(t *testing.T) {
+	if err := ValidatePassphrase("short"); err == nil {
+		t.Fatal("short passphrase accepted")
+	}
+	if err := WriteFile(filepath.Join(t.TempDir(), "x.ibccbackup"), fixture(), "short"); err == nil {
+		t.Fatal("short passphrase exported")
+	}
+}
+
+func TestEncryptedBackupCanSafelyOverwriteExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migration.ibccbackup")
+	if err := WriteFile(path, fixture(), "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	second := fixture()
+	second.UI.Scale = 1.5
+	if err := WriteFile(path, second, "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(path, "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UI.Scale != 1.5 {
+		t.Fatalf("overwrite did not replace backup: scale=%v", got.UI.Scale)
+	}
+	if _, err := os.Stat(path + ".previous"); !os.IsNotExist(err) {
+		t.Fatalf("temporary previous file was not cleaned up: %v", err)
+	}
+}
+
+func TestEncryptedBackupRejectsMinimizedStartupWithoutStartupEnabled(t *testing.T) {
+	bundle := fixture()
+	bundle.UI.StartupEnabled = false
+	bundle.UI.StartMinimized = true
+	path := filepath.Join(t.TempDir(), "invalid-startup.ibccbackup")
+	if err := WriteFile(path, bundle, "correct horse battery staple"); err == nil {
+		t.Fatal("backup with minimized startup while Windows startup is disabled was written")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("invalid backup file should not be created: %v", err)
+	}
+}
+
+func TestFailedExportPreservesLastKnownGoodBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migration.ibccbackup")
+	want := fixture()
+	if err := WriteFile(path, want, "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := fixture()
+	invalid.UI.StartupEnabled = false
+	if err := WriteFile(path, invalid, "correct horse battery staple"); err == nil {
+		t.Fatal("invalid replacement backup was accepted")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("failed export replaced the last known-good backup")
+	}
+	if _, _, err := InspectFile(path, "correct horse battery staple"); err != nil {
+		t.Fatalf("last known-good backup no longer verifies: %v", err)
+	}
+}

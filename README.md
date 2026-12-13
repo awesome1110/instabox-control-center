@@ -1,6 +1,35 @@
-# InstaBox Control Center v0.8.0
+# InstaBox Control Center v0.9.2
 
 Windows 11 x64 native desktop application for managing multiple InstaBox workspaces. Built with Go 1.23, native Win32/GDI UI and Windows bundled SQLite API. No external runtime is required to run the EXE.
+
+## v0.9.2 changes — reliability and recovery
+
+- Lifecycle requests now persist an explicit submission boundary before the provider POST. On restart, a request known not to have been submitted may safely continue after a fresh provider-state validation.
+- Requests whose submission outcome is ambiguous are reconciled read-only. The app checks the provider machine state and, when available, the provider operation ID/status. It never automatically resends an ambiguous pause/resume POST.
+- Legacy v0.9.1 pending operations have no submission-phase marker, so they are treated conservatively as ambiguous and reconciled without replay.
+- The Operations page now uses **Check status** for read-only reconciliation and provides a separately confirmed **Close as not applied** action. That action succeeds only after a fresh provider read confirms the original source state and no active/provider operation ID.
+- HTTP 429 responses create a persistent per-workspace rate-limit window. Structured retry metadata and `Retry-After` are honored; a throttled workspace is held back without blocking unrelated workspaces.
+- Full backup export verifies the encrypted temporary file, validates the decrypted bundle and compares it with the source snapshot before replacing an existing backup. The promoted file is authenticated again before the previous backup is removed.
+- Full backup import shows a verified restore preview and creates both a full encrypted safety backup and a SQLite safety copy before applying the import.
+
+## v0.9.1 changes — Windows startup integration
+
+- Adds Settings → Windows startup with a per-user Run registry entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Supports optional start-minimized behavior using the existing system tray (`--tray`).
+- Requires no administrator privileges and removes only this app's registry value when disabled.
+- Starting at sign-in never enables live VPS writes; live control remains session-scoped and off by default.
+- Includes startup preferences in encrypted full migration backups and reapplies them during restore using the current executable path.
+- If the EXE is moved after enabling startup, turn the setting off and on again so Windows receives the new path.
+
+## v0.9.0 changes — encrypted full migration backup
+
+- Adds a single encrypted `.ibccbackup` file for moving the complete app setup to a new Windows installation.
+- Includes all real account and VPS records, runtime/session history, operation history, schedules, theme, polling interval, display scale, notification preference, Windows startup and start-minimized preferences, SSH aliases, API keys and account-scoped SSH private/public key pairs.
+- Uses PBKDF2-HMAC-SHA256 key derivation (600,000 rounds) and AES-256-GCM authenticated encryption. The backup is encrypted before it is written to disk.
+- Import restores API keys to the new Windows Credential Manager, restores SSH private keys under the new user profile, marks provider machine state uncertain until a fresh sync, regenerates SSH certificates/aliases using each account's own API key, and reapplies the Windows startup preference for the current EXE path.
+- Short-lived SSH certificates and unrelated personal OpenSSH config entries are not included; certificates are reissued and only InstaBox-managed alias blocks are rebuilt.
+- Export refuses to create a purported full backup if an account API key or an SSH private key required by a saved alias is missing.
+- Passphrases must be at least 12 characters. Keep the backup file and passphrase separately; losing the passphrase makes the backup unrecoverable.
 
 ## v0.8.0 changes — provider runtime cooldown manager
 
@@ -26,9 +55,17 @@ Windows 11 x64 native desktop application for managing multiple InstaBox workspa
 
 ## Upgrade safety and release provenance
 
-On first launch, v0.8.0 creates a one-time SQLite online backup before writing the upgraded application state. The backup is stored beside the active database under `%LOCALAPPDATA%\InstaBoxControlCenterGo`. API keys are not in SQLite; they remain in Windows Credential Manager.
+On first launch, the app creates a one-time SQLite online backup before writing upgraded application state. The backup is stored beside the active database under `%LOCALAPPDATA%\InstaBoxControlCenterGo`. API keys are not in SQLite; they remain in Windows Credential Manager.
 
-This release builds on the v0.7.0 source baseline. The v0.6.0 executable should be retained as a rollback copy until live cooldown detection, SSH reconnect and lifecycle acceptance tests pass on your Windows machine.
+This release continues the v0.9.1 source baseline and preserves its multi-account, SSH, runtime, cooldown, automation, startup and migration features. Keep the last known-good executable as a rollback copy until live lifecycle recovery, rate-limit behavior and backup import are accepted on your Windows machine.
+
+## Full migration backup
+
+Open Settings → Windows startup to enable **Run at Windows startup** and optionally **Start minimized**. This is a per-user Windows setting and requires no administrator permission. Startup never enables live VPS writes. If you move the EXE after enabling startup, turn the setting off and on again.
+
+Open Settings → Full migration backup. Enter a passphrase of at least 12 characters and confirm it, then choose **Export full encrypted backup**. On a new Windows installation, install/run the application, open the same page, enter the passphrase, and choose **Import full encrypted backup**. The import creates a safety database backup first. After import, accounts reconnect and actual VPS states are re-synchronized; SSH certificates are short-lived and are regenerated through the direct account-scoped API.
+
+The backup contains API keys and SSH private keys, so treat it like a password vault. Store it on encrypted storage and keep the passphrase separately. The app does not export your unrelated personal SSH keys or unmanaged OpenSSH config entries. The previous database-only backup buttons remain available for local rollback but do not contain secrets; use the full migration backup for OS reinstall.
 
 ## Build on Windows
 
@@ -50,4 +87,4 @@ No C compiler, Visual Studio, Node.js, Rust or external database server is neede
 
 ## Known validation limits
 
-Automated core/SSH tests, race tests, static analysis and Windows x64 cross-compilation are run in the build environment. Actual Windows GUI rendering, Windows OpenSSH key permissions, live `cooldownUntil` response shape, real 409 cooldown handling, certificate issuance after cooldown and SSH connection against the user's live workspace require Windows-side acceptance testing.
+Automated core/SSH/backup tests, selected race tests, static analysis and Windows x64 cross-compilation are run in the build environment. Actual Windows GUI rendering, Windows Credential Manager/startup behavior, live operation recovery, provider 429 response behavior, backup restore on a clean Windows profile, Windows OpenSSH key permissions, live `cooldownUntil` response shape, real 409 cooldown handling, certificate issuance after cooldown and SSH connection against the user's live workspace require Windows-side acceptance testing.

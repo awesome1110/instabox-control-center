@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,7 +22,7 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "0.8.0"
+const Version = "0.9.2"
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string
@@ -57,6 +58,8 @@ type Account struct {
 	Next                        time.Time
 	LastSync                    time.Time
 	Failures                    int
+	RateLimitedUntil            time.Time `json:"rateLimitedUntil,omitempty"`
+	RateLimitReason             string    `json:"rateLimitReason,omitempty"`
 }
 type Event struct {
 	At                      time.Time
@@ -66,6 +69,9 @@ type Operation struct {
 	ID, AccountID, MachineID, ProviderMachineID      string
 	Action, State, ProviderID, IdempotencyKey, Error string
 	CreatedAt, UpdatedAt                             time.Time
+	SubmissionPhaseKnown                             bool   `json:"submissionPhaseKnown,omitempty"`
+	SubmissionAttempted                              bool   `json:"submissionAttempted,omitempty"`
+	PreviousState                                    string `json:"previousState,omitempty"`
 }
 type Task struct {
 	ID, Machine, Action string
@@ -87,6 +93,21 @@ type State struct {
 	Tasks      []Task
 	Light      bool
 	Poll       int
+}
+
+// SSHKeyMaterial contains the long-lived account-scoped OpenSSH key pair.
+// Short-lived provider certificates are deliberately not exported; they are reissued after restore.
+type SSHKeyMaterial struct {
+	Private []byte
+	Public  []byte
+}
+
+// PortableSnapshot contains the complete user-owned application state and the secrets
+// needed to migrate it to another Windows installation. The caller must encrypt it before writing.
+type PortableSnapshot struct {
+	State       State
+	Credentials map[string]string
+	SSHKeys     map[string]SSHKeyMaterial
 }
 type Store interface {
 	Load() (State, error)
@@ -113,6 +134,7 @@ type Engine struct {
 	runtimeBase    map[string]time.Duration
 	runtimeAnchor  map[string]time.Time
 	stop           chan struct{}
+	recoveryDone   chan struct{}
 	wg             sync.WaitGroup
 	closed         bool
 }
@@ -201,6 +223,14 @@ func purgeDemoState(s *State) (map[string]bool, map[string]bool) {
 }
 
 func New(store Store) (*Engine, error) {
+	return NewWithAPI(store, NewAPI())
+}
+
+// NewWithAPI allows the provider client to be injected for deterministic contract and recovery tests.
+func NewWithAPI(store Store, api *API) (*Engine, error) {
+	if api == nil {
+		api = NewAPI()
+	}
 	s, err := store.Load()
 	if err != nil {
 		return nil, err
@@ -228,7 +258,7 @@ func New(store Store) (*Engine, error) {
 			s.Accounts[i].Health = "Reconnect required"
 		}
 	}
-	e := &Engine{st: s, store: store, keys: map[string]string{}, api: NewAPI(), busy: map[string]bool{}, machineBusy: map[string]bool{}, operationSem: map[string]chan struct{}{}, sshRefreshBusy: map[string]bool{}, runtimeBase: map[string]time.Duration{}, runtimeAnchor: map[string]time.Time{}, stop: make(chan struct{})}
+	e := &Engine{st: s, store: store, keys: map[string]string{}, api: api, busy: map[string]bool{}, machineBusy: map[string]bool{}, operationSem: map[string]chan struct{}{}, sshRefreshBusy: map[string]bool{}, runtimeBase: map[string]time.Duration{}, runtimeAnchor: map[string]time.Time{}, stop: make(chan struct{}), recoveryDone: make(chan struct{})}
 	if cs, ok := store.(CredentialStore); ok {
 		// Remove any credential references left by the old synthetic demo accounts.
 		for aid := range demoAccounts {
@@ -259,8 +289,16 @@ func New(store Store) (*Engine, error) {
 	for i := range e.st.Operations {
 		op := &e.st.Operations[i]
 		if activeOperation(op.State) {
+			if op.PreviousState == "" {
+				op.PreviousState = op.State
+			}
+			// Old v0.9.1 records did not persist whether the POST had begun.
+			// Treat those as ambiguous and never replay them automatically.
+			if !op.SubmissionPhaseKnown && op.ProviderID == "" {
+				op.SubmissionAttempted = true
+			}
 			op.State = "INTERRUPTED"
-			op.Error = "Application restarted while operation was in progress; reconcile before retrying."
+			op.Error = "Application restarted during an operation. Provider state will be reconciled; an ambiguous request will never be replayed automatically."
 			op.UpdatedAt = now
 		}
 	}
@@ -272,6 +310,9 @@ func New(store Store) (*Engine, error) {
 	}
 	e.wg.Add(1)
 	go e.loop()
+	// Recover provider operations asynchronously after the engine is ready.
+	e.wg.Add(1)
+	go e.recoverInterruptedOperations()
 	return e, nil
 }
 
@@ -555,7 +596,7 @@ func machineIndex(s *State, mid string) int {
 }
 func activeOperation(state string) bool {
 	switch state {
-	case "QUEUED", "VALIDATING", "SUBMITTED", "WAITING_FOR_PROVIDER", "VERIFYING", "INTERRUPTED", "RECONCILIATION_REQUIRED", "TIMED_OUT":
+	case "QUEUED", "VALIDATING", "SUBMITTING", "SUBMITTED", "WAITING_FOR_PROVIDER", "VERIFYING", "RECONCILING", "INTERRUPTED", "RECONCILIATION_REQUIRED", "TIMED_OUT":
 		return true
 	}
 	return false
@@ -648,6 +689,11 @@ func (e *Engine) QueueAction(mid, action string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("account key is not available; reconnect this account")
 	}
+	if ai >= 0 && e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		until := e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST")
+		e.mu.Unlock()
+		return fmt.Errorf("this workspace is rate-limited until %s; other workspaces remain available", until)
+	}
 	if e.machineBusy[mid] || pendingForMachine(e.st, mid) {
 		e.mu.Unlock()
 		return fmt.Errorf("another lifecycle operation is already pending for this VPS")
@@ -672,7 +718,7 @@ func (e *Engine) QueueAction(mid, action string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("unsupported lifecycle action")
 	}
-	op := Operation{ID: id(), AccountID: m.Account, MachineID: m.ID, ProviderMachineID: m.ProviderID, Action: action, State: "QUEUED", IdempotencyKey: id(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	op := Operation{ID: id(), AccountID: m.Account, MachineID: m.ID, ProviderMachineID: m.ProviderID, Action: action, State: "QUEUED", IdempotencyKey: id(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), SubmissionPhaseKnown: true}
 	if err := e.change(func(s *State) error {
 		s.Operations = append([]Operation{op}, s.Operations...)
 		addEvent(s, m.Name, action, "QUEUED", op.CreatedAt)
@@ -694,6 +740,81 @@ func (e *Engine) accountSemaphoreLocked(accountID string) chan struct{} {
 		e.operationSem[accountID] = sem
 	}
 	return sem
+}
+
+func (e *Engine) recoverInterruptedOperations() {
+	defer e.wg.Done()
+	defer close(e.recoveryDone)
+	e.mu.Lock()
+	ops := append([]Operation(nil), e.st.Operations...)
+	for _, op := range ops {
+		if !activeOperation(op.State) || e.machineBusy[op.MachineID] {
+			continue
+		}
+		key := e.keys[op.AccountID]
+		if key == "" {
+			continue
+		}
+		e.machineBusy[op.MachineID] = true
+		if op.SubmissionPhaseKnown && !op.SubmissionAttempted && op.ProviderID == "" {
+			// The durable phase marker proves no lifecycle POST was started.
+			_ = e.change(func(s *State) error {
+				for i := range s.Operations {
+					if s.Operations[i].ID == op.ID {
+						s.Operations[i].State = "QUEUED"
+						s.Operations[i].Error = "Recovered before submission; validating provider state before the first request."
+						s.Operations[i].UpdatedAt = time.Now().UTC()
+					}
+				}
+				return nil
+			})
+			e.launchOperationLocked(op.ID, key, op.AccountID)
+		} else {
+			e.launchReconciliationLocked(op.ID, key, op.AccountID)
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) launchReconciliationLocked(opID, key, accountID string) {
+	sem := e.accountSemaphoreLocked(accountID)
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			e.reconcileOperationBody(opID, key)
+		case <-e.stop:
+			e.mu.Lock()
+			for _, op := range e.st.Operations {
+				if op.ID == opID {
+					delete(e.machineBusy, op.MachineID)
+					break
+				}
+			}
+			e.mu.Unlock()
+		}
+	}()
+}
+
+func (e *Engine) markSubmissionAttempted(opID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		for i := range s.Operations {
+			op := &s.Operations[i]
+			if op.ID == opID {
+				op.SubmissionPhaseKnown = true
+				op.SubmissionAttempted = true
+				op.State = "SUBMITTING"
+				op.UpdatedAt = time.Now().UTC()
+				addEvent(s, op.MachineID, op.Action, "SUBMISSION ATTEMPT DURABLY RECORDED", op.UpdatedAt)
+				return nil
+			}
+		}
+		return fmt.Errorf("operation not found")
+	})
 }
 
 func (e *Engine) launchOperationLocked(opID, key, accountID string) {
@@ -788,6 +909,9 @@ func (e *Engine) credentialForSubmission(accountID string) (string, error) {
 	if key == "" {
 		return "", fmt.Errorf("account credential is unavailable")
 	}
+	if e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		return "", fmt.Errorf("workspace API rate limit remains active until %s", e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST"))
+	}
 	return key, nil
 }
 
@@ -846,6 +970,7 @@ func (e *Engine) executeOperationBody(opID, key string) {
 		_ = e.setOperation(opID, "VALIDATING", "", "")
 		current, err := e.api.Machine(key, op.ProviderMachineID)
 		if err != nil {
+			e.recordAccountAPIError(op.AccountID, err)
 			if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" && op.Action == "Resume" {
 				e.finishCooldownOperation(opID, op.MachineID, ae)
 			} else {
@@ -875,8 +1000,15 @@ func (e *Engine) executeOperationBody(opID, key string) {
 			e.finishOperation(opID, "FAILED", err.Error(), nil)
 			return
 		}
+		// Persist the submission boundary before sending the non-idempotent request.
+		// A crash after this point is treated as ambiguous and is reconciled read-only.
+		if err = e.markSubmissionAttempted(opID); err != nil {
+			e.finishOperation(opID, "FAILED", "Could not durably record submission boundary: "+err.Error(), nil)
+			return
+		}
 		providerOp, err := e.api.SubmitLifecycle(key, op.ProviderMachineID, op.Action, op.IdempotencyKey)
 		if err != nil {
+			e.recordAccountAPIError(op.AccountID, err)
 			if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" && op.Action == "Resume" {
 				e.finishCooldownOperation(opID, op.MachineID, ae)
 				return
@@ -901,6 +1033,7 @@ func (e *Engine) executeOperationBody(opID, key string) {
 	for attempts := 0; attempts < 12; attempts++ {
 		providerOp, err := e.api.Operation(key, op.ProviderID)
 		if err != nil {
+			e.recordAccountAPIError(op.AccountID, err)
 			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not confirm provider operation. "+err.Error(), nil)
 			return
 		}
@@ -921,6 +1054,7 @@ func (e *Engine) executeOperationBody(opID, key string) {
 			_ = e.setOperation(opID, "VERIFYING", op.ProviderID, "")
 			m, getErr := e.api.Machine(key, op.ProviderMachineID)
 			if getErr != nil {
+				e.recordAccountAPIError(op.AccountID, getErr)
 				e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Operation succeeded but final machine state could not be read: "+getErr.Error(), nil)
 				return
 			}
@@ -978,29 +1112,203 @@ func (e *Engine) ReconcileOperation(opID string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("reconnect the account before reconciling")
 	}
+	if ai := accountIndex(&e.st, op.AccountID); ai >= 0 && e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		until := e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST")
+		e.mu.Unlock()
+		return fmt.Errorf("workspace API rate limit remains active until %s", until)
+	}
 	if e.machineBusy[op.MachineID] {
 		e.mu.Unlock()
 		return fmt.Errorf("operation is already being checked")
 	}
-	if op.ProviderID == "" && time.Since(op.CreatedAt) > 6*24*time.Hour {
+	e.machineBusy[op.MachineID] = true
+	_ = e.change(func(s *State) error {
+		for i := range s.Operations {
+			if s.Operations[i].ID == opID {
+				s.Operations[i].State = "RECONCILING"
+				s.Operations[i].UpdatedAt = time.Now().UTC()
+				s.Operations[i].Error = "Read-only provider reconciliation in progress; no lifecycle request will be resubmitted."
+			}
+		}
+		return nil
+	})
+	e.launchReconciliationLocked(opID, key, op.AccountID)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) reconcileOperationBody(opID, key string) {
+	defer func() {
+		e.mu.Lock()
+		for _, op := range e.st.Operations {
+			if op.ID == opID {
+				delete(e.machineBusy, op.MachineID)
+				break
+			}
+		}
 		e.mu.Unlock()
-		return fmt.Errorf("idempotency key is too old to safely replay")
+	}()
+	e.mu.Lock()
+	var op Operation
+	for _, v := range e.st.Operations {
+		if v.ID == opID {
+			op = v
+			break
+		}
+	}
+	e.mu.Unlock()
+	if op.ID == "" {
+		return
+	}
+	if op.ProviderID == "" {
+		remote, err := e.api.Machine(key, op.ProviderMachineID)
+		if err != nil {
+			e.recordAccountAPIError(op.AccountID, err)
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not read current provider state. No lifecycle request was sent again. "+err.Error(), nil)
+			return
+		}
+		if remote.OperationID != "" {
+			op.ProviderID = remote.OperationID
+			_ = e.setOperation(opID, "WAITING_FOR_PROVIDER", remote.OperationID, "Provider machine details exposed an operation ID; checking that operation.")
+		} else {
+			state := Normalize(remote.State)
+			target, source := operationStates(op.Action)
+			if state == target {
+				e.finishOperation(opID, "SUCCEEDED", "Current provider machine state matches the requested target; verified read-only after interruption.", &remote)
+				if op.Action == "Resume" {
+					e.refreshSSHCertificateAfterResume(op.MachineID)
+				}
+				return
+			}
+			if state == source {
+				e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider still reports the original state and exposes no operation ID. The submission outcome cannot be proven; no automatic retry was sent. Resolve this operation explicitly after reviewing the provider dashboard.", &remote)
+				return
+			}
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider reports state "+state+"; it does not prove success or non-submission. No retry was sent.", &remote)
+			return
+		}
+	}
+	providerOp, err := e.api.Operation(key, op.ProviderID)
+	if err != nil {
+		e.recordAccountAPIError(op.AccountID, err)
+		e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Could not confirm provider operation. No lifecycle request was resubmitted. "+err.Error(), nil)
+		return
+	}
+	if providerOp.ID != "" && providerOp.ID != op.ProviderID || providerOp.MachineID != "" && providerOp.MachineID != op.ProviderMachineID {
+		e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation identity does not match this workspace/machine; refusing to apply its result.", nil)
+		return
+	}
+	expectedType := "suspend"
+	if op.Action == "Resume" {
+		expectedType = "resume"
+	}
+	if providerOp.Type != "" && !strings.EqualFold(providerOp.Type, expectedType) {
+		e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation type does not match the requested action.", nil)
+		return
+	}
+	switch strings.ToLower(providerOp.State) {
+	case "succeeded":
+		remote, getErr := e.api.Machine(key, op.ProviderMachineID)
+		if getErr != nil {
+			e.recordAccountAPIError(op.AccountID, getErr)
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation succeeded but final machine state could not be read: "+getErr.Error(), nil)
+			return
+		}
+		target, _ := operationStates(op.Action)
+		if Normalize(remote.State) != target {
+			e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Provider operation succeeded but machine state is "+Normalize(remote.State)+", not "+target, &remote)
+			return
+		}
+		e.finishOperation(opID, "SUCCEEDED", "Provider operation and final machine state verified during read-only reconciliation.", &remote)
+		if op.Action == "Resume" {
+			e.refreshSSHCertificateAfterResume(op.MachineID)
+		}
+	case "failed":
+		msg := "Provider operation failed"
+		if len(providerOp.Error) > 0 && string(providerOp.Error) != "null" {
+			msg = string(providerOp.Error)
+		}
+		e.finishOperation(opID, "FAILED", msg, nil)
+	case "queued", "running", "starting", "working", "":
+		_ = e.setOperation(opID, "WAITING_FOR_PROVIDER", op.ProviderID, "Provider operation is still pending. Select Check provider status to query again.")
+	default:
+		e.finishOperation(opID, "RECONCILIATION_REQUIRED", "Unknown provider operation state: "+providerOp.State, nil)
+	}
+}
+
+func operationStates(action string) (target, source string) {
+	if action == "Pause" {
+		return "PAUSED", "RUNNING"
+	}
+	if action == "Resume" {
+		return "RUNNING", "PAUSED"
+	}
+	return "", ""
+}
+
+// ResolveOperation explicitly closes an ambiguous operation only after a fresh provider read.
+// NOT_APPLIED requires the original source state and no provider operation ID. COMPLETED requires target state.
+func (e *Engine) ResolveOperation(opID, resolution string) error {
+	e.mu.Lock()
+	var op Operation
+	for _, candidate := range e.st.Operations {
+		if candidate.ID == opID {
+			op = candidate
+			break
+		}
+	}
+	if op.ID == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("operation not found")
+	}
+	if op.State != "RECONCILIATION_REQUIRED" && op.State != "INTERRUPTED" {
+		e.mu.Unlock()
+		return fmt.Errorf("only unresolved operations can be manually resolved")
+	}
+	key := e.keys[op.AccountID]
+	if key == "" {
+		e.mu.Unlock()
+		return fmt.Errorf("reconnect the owning workspace before resolving")
+	}
+	if e.machineBusy[op.MachineID] {
+		e.mu.Unlock()
+		return fmt.Errorf("machine is already being checked")
 	}
 	e.machineBusy[op.MachineID] = true
-	if op.ProviderID == "" {
-		_ = e.change(func(s *State) error {
-			for i := range s.Operations {
-				if s.Operations[i].ID == opID {
-					s.Operations[i].State = "QUEUED"
-					s.Operations[i].Error = "Replaying original request with its original idempotency key."
-					s.Operations[i].UpdatedAt = time.Now().UTC()
-				}
-			}
-			return nil
-		})
-	}
-	e.launchOperationLocked(opID, key, op.AccountID)
 	e.mu.Unlock()
+	remote, err := e.api.Machine(key, op.ProviderMachineID)
+	if err != nil {
+		e.recordAccountAPIError(op.AccountID, err)
+		e.mu.Lock()
+		delete(e.machineBusy, op.MachineID)
+		e.mu.Unlock()
+		return fmt.Errorf("could not verify current provider state: %w", err)
+	}
+	target, source := operationStates(op.Action)
+	state := Normalize(remote.State)
+	switch resolution {
+	case "COMPLETED":
+		if state != target {
+			e.mu.Lock()
+			delete(e.machineBusy, op.MachineID)
+			e.mu.Unlock()
+			return fmt.Errorf("cannot mark completed: provider state is %s, expected %s", state, target)
+		}
+		e.finishOperation(opID, "SUCCEEDED", "User resolved after fresh provider state matched the requested target.", &remote)
+	case "NOT_APPLIED":
+		if state != source || remote.OperationID != "" || op.ProviderID != "" {
+			e.mu.Lock()
+			delete(e.machineBusy, op.MachineID)
+			e.mu.Unlock()
+			return fmt.Errorf("cannot close as not applied: provider state is %s or an operation ID exists", state)
+		}
+		e.finishOperation(opID, "NOT_APPLIED", "User explicitly closed this ambiguous request after fresh provider state matched the original state; no retry was issued.", &remote)
+	default:
+		e.mu.Lock()
+		delete(e.machineBusy, op.MachineID)
+		e.mu.Unlock()
+		return fmt.Errorf("resolution must be COMPLETED or NOT_APPLIED")
+	}
 	return nil
 }
 
@@ -1374,6 +1682,9 @@ func (e *Engine) sshCredential(mid string) (Machine, string, error) {
 	if !e.st.Accounts[ai].Enabled {
 		return Machine{}, "", fmt.Errorf("the VPS account is disabled")
 	}
+	if e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		return Machine{}, "", fmt.Errorf("workspace API rate limit remains active until %s", e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST"))
+	}
 	return m, key, nil
 }
 
@@ -1500,6 +1811,7 @@ func (e *Engine) issueSSHConnection(mid string) (Machine, string, SSHConnection,
 	}
 	conn, err := e.api.CreateSSHConnection(key, m.ProviderID, publicKey, id())
 	if err != nil {
+		e.recordAccountAPIError(m.Account, err)
 		return Machine{}, "", SSHConnection{}, err
 	}
 	return m, privatePath, conn, nil
@@ -1588,6 +1900,7 @@ func (e *Engine) RefreshSSHCertificate(mid string) error {
 	}
 	conn, err := e.api.CreateSSHConnection(key, m.ProviderID, strings.TrimSpace(string(pub)), id())
 	if err != nil {
+		e.recordAccountAPIError(m.Account, err)
 		if ae, ok := err.(*APIError); ok && ae.Code == "machine_cooldown" {
 			until := ae.CooldownUntil
 			if until.IsZero() && ae.RetryAfter > 0 {
@@ -1740,11 +2053,20 @@ func (e *Engine) FetchUsage(accountID string) (json.RawMessage, error) {
 		return nil, fmt.Errorf("account is disabled")
 	}
 	key := e.keys[accountID]
+	if e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		until := e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST")
+		e.mu.Unlock()
+		return nil, fmt.Errorf("workspace API rate limit remains active until %s", until)
+	}
 	e.mu.Unlock()
 	if key == "" {
 		return nil, fmt.Errorf("reconnect this workspace before requesting usage")
 	}
-	return e.api.Usage(key)
+	data, err := e.api.Usage(key)
+	if err != nil {
+		e.recordAccountAPIError(accountID, err)
+	}
+	return data, err
 }
 
 // FetchMetrics uses the selected machine's owning workspace credential. It
@@ -2015,12 +2337,63 @@ func (e *Engine) ReplaceAccountKey(aid, key string) error {
 	return nil
 }
 
+func (e *Engine) recordAccountAPIError(accountID string, err error) {
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 429 {
+		return
+	}
+	now := time.Now().UTC()
+	delay := ae.RetryAfter
+	if delay <= 0 {
+		e.mu.Lock()
+		failures := 1
+		if i := accountIndex(&e.st, accountID); i >= 0 {
+			failures = e.st.Accounts[i].Failures + 1
+		}
+		e.mu.Unlock()
+		delay = 15 * time.Second
+		for n := 1; n < failures && delay < 120*time.Second; n++ {
+			delay *= 2
+		}
+		if delay > 120*time.Second {
+			delay = 120 * time.Second
+		}
+		var b [1]byte
+		if _, randomErr := rand.Read(b[:]); randomErr == nil {
+			delay += time.Duration(b[0]%4) * time.Second
+		}
+	}
+	until := now.Add(delay)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.change(func(s *State) error {
+		if i := accountIndex(s, accountID); i >= 0 {
+			a := &s.Accounts[i]
+			if until.After(a.RateLimitedUntil) {
+				a.RateLimitedUntil = until
+			}
+			a.RateLimitReason = "HTTP 429 · provider rate limit"
+			if a.Next.Before(a.RateLimitedUntil) {
+				a.Next = a.RateLimitedUntil
+			}
+			a.Health = "Rate limited until " + a.RateLimitedUntil.Local().Format("15:04:05 MST")
+			addEvent(s, a.Name, "API rate limit", "THROTTLED UNTIL "+a.RateLimitedUntil.Local().Format("2006-01-02 15:04:05 MST"), now)
+		}
+		return nil
+	})
+}
+
 func (e *Engine) RefreshAccount(aid string) error {
 	e.mu.Lock()
 	key := e.keys[aid]
 	if key == "" {
 		e.mu.Unlock()
 		return fmt.Errorf("reconnect account to refresh")
+	}
+	if ai := accountIndex(&e.st, aid); ai >= 0 && e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		until := e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST")
+		e.mu.Unlock()
+		return fmt.Errorf("workspace is rate-limited until %s", until)
 	}
 	if e.busy[aid] {
 		e.mu.Unlock()
@@ -2083,6 +2456,8 @@ func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
 		s.Accounts[i].Health = "Connected"
 		s.Accounts[i].LastSync = now
 		s.Accounts[i].Failures = 0
+		s.Accounts[i].RateLimitedUntil = time.Time{}
+		s.Accounts[i].RateLimitReason = ""
 		s.Accounts[i].Next = now.Add(time.Duration(s.Poll) * time.Second)
 	}
 }
@@ -2153,7 +2528,14 @@ func (e *Engine) poll(aid, key string) {
 			delay = retry
 		}
 		a.Next = now.Add(delay)
-		a.Health = err.Error()
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == 429 {
+			a.RateLimitedUntil = a.Next
+			a.RateLimitReason = "HTTP 429 · provider rate limit"
+			a.Health = "Rate limited until " + a.RateLimitedUntil.Local().Format("15:04:05 MST")
+		} else {
+			a.Health = err.Error()
+		}
 		for i := range s.Machines {
 			m := &s.Machines[i]
 			if m.Account == aid {
@@ -2359,6 +2741,335 @@ func Filter(s State, query, state string, live bool) []Machine {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// ExportPortableSnapshot captures all durable VPS/account settings and the secrets
+// required to reconnect after a Windows reinstall. It refuses partial exports when an
+// account credential or an SSH key pair required by a saved alias is missing.
+func (e *Engine) ExportPortableSnapshot() (PortableSnapshot, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out PortableSnapshot
+	if e.closed {
+		return out, fmt.Errorf("application is closing")
+	}
+	if len(e.busy) > 0 || len(e.machineBusy) > 0 {
+		return out, fmt.Errorf("wait for account synchronization and VPS operations to finish before exporting")
+	}
+	for _, op := range e.st.Operations {
+		if activeOperation(op.State) {
+			return out, fmt.Errorf("reconcile pending VPS operations before creating a migration backup")
+		}
+	}
+	s := clone(e.st)
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if m.Demo {
+			return out, fmt.Errorf("unexpected demo VPS record found; refresh inventory before exporting")
+		}
+		if m.State == "RUNNING" && !m.Uncertain && len(m.Sessions) > 0 {
+			last := &m.Sessions[len(m.Sessions)-1]
+			elapsed := e.runtimeBase[m.ID]
+			if anchor, ok := e.runtimeAnchor[m.ID]; ok {
+				elapsed += time.Since(anchor)
+			}
+			if elapsed >= 0 {
+				last.End = last.Start.Add(elapsed)
+			}
+		}
+	}
+	credentials := make(map[string]string, len(s.Accounts))
+	sshKeys := map[string]SSHKeyMaterial{}
+	cs, hasCredentialStore := e.store.(CredentialStore)
+	for _, account := range s.Accounts {
+		if account.Demo {
+			return out, fmt.Errorf("demo accounts cannot be included in a real VPS migration backup")
+		}
+		key := e.keys[account.ID]
+		if key == "" && hasCredentialStore {
+			var err error
+			key, err = cs.LoadCredential(account.ID)
+			if err != nil {
+				return out, fmt.Errorf("could not read API credential for account %q: %w", account.Name, err)
+			}
+		}
+		if key == "" || keyID(key) != account.ID {
+			return out, fmt.Errorf("account %q is missing its saved API key; reconnect that account before exporting a complete backup", account.Name)
+		}
+		credentials[account.ID] = key
+		privatePath, err := accountSSHKeyPath(account.ID)
+		if err != nil {
+			return out, err
+		}
+		private, privateErr := os.ReadFile(privatePath)
+		public, publicErr := os.ReadFile(privatePath + ".pub")
+		needsSSH := false
+		for _, machine := range s.Machines {
+			if machine.Account == account.ID && machine.SSHAlias != "" {
+				needsSSH = true
+				break
+			}
+		}
+		if os.IsNotExist(privateErr) && os.IsNotExist(publicErr) && !needsSSH {
+			continue
+		}
+		if privateErr != nil || publicErr != nil {
+			return out, fmt.Errorf("account %q has an incomplete SSH key pair; repair or regenerate its SSH alias before exporting", account.Name)
+		}
+		if !strings.Contains(string(private), "BEGIN OPENSSH PRIVATE KEY") || !strings.HasPrefix(strings.TrimSpace(string(public)), "ssh-ed25519 ") {
+			return out, fmt.Errorf("account %q has an invalid SSH key pair; regenerate its SSH alias before exporting", account.Name)
+		}
+		sshKeys[account.ID] = SSHKeyMaterial{Private: append([]byte(nil), private...), Public: append([]byte(nil), public...)}
+	}
+	out = PortableSnapshot{State: s, Credentials: credentials, SSHKeys: sshKeys}
+	return out, nil
+}
+
+// ValidatePortableSnapshot performs side-effect-free validation for restore previews.
+func ValidatePortableSnapshot(in PortableSnapshot) error {
+	if in.State.Poll < 5 || in.State.Poll > 120 {
+		return fmt.Errorf("migration backup has an invalid polling interval")
+	}
+	if len(in.State.Accounts) == 0 && len(in.State.Machines) > 0 {
+		return fmt.Errorf("migration backup contains VPS records without accounts")
+	}
+	accountIDs := map[string]bool{}
+	for _, account := range in.State.Accounts {
+		if account.ID == "" || account.Demo || accountIDs[account.ID] {
+			return fmt.Errorf("migration backup contains an invalid or duplicate account")
+		}
+		accountIDs[account.ID] = true
+		key := in.Credentials[account.ID]
+		if key == "" || keyID(key) != account.ID {
+			return fmt.Errorf("migration backup is missing a valid API key for account %q", account.Name)
+		}
+	}
+	machineIDs, aliases, aliasAccounts := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, machine := range in.State.Machines {
+		if machine.ID == "" || machine.Demo || machineIDs[machine.ID] || !accountIDs[machine.Account] || machine.ProviderID == "" {
+			return fmt.Errorf("migration backup contains an invalid VPS or account reference")
+		}
+		machineIDs[machine.ID] = true
+		if machine.SSHAlias != "" {
+			if err := sshconfig.ValidateAlias(machine.SSHAlias); err != nil {
+				return fmt.Errorf("invalid SSH alias for %q: %w", machine.Name, err)
+			}
+			alias := strings.ToLower(machine.SSHAlias)
+			if aliases[alias] {
+				return fmt.Errorf("migration backup contains duplicate SSH alias %q", machine.SSHAlias)
+			}
+			aliases[alias] = true
+			aliasAccounts[machine.Account] = true
+		}
+	}
+	for accountID := range aliasAccounts {
+		if _, ok := in.SSHKeys[accountID]; !ok {
+			return fmt.Errorf("migration backup is missing the SSH private key for account %s", accountID)
+		}
+	}
+	for accountID := range in.Credentials {
+		if !accountIDs[accountID] {
+			return fmt.Errorf("migration backup contains a credential for an unknown account")
+		}
+	}
+	for accountID, pair := range in.SSHKeys {
+		if !accountIDs[accountID] || len(pair.Private) == 0 || len(pair.Private) > 64<<10 || len(pair.Public) == 0 || len(pair.Public) > 16<<10 {
+			return fmt.Errorf("migration backup contains an invalid SSH key pair")
+		}
+		if !strings.Contains(string(pair.Private), "BEGIN OPENSSH PRIVATE KEY") || !strings.HasPrefix(strings.TrimSpace(string(pair.Public)), "ssh-ed25519 ") {
+			return fmt.Errorf("migration backup contains an unsupported SSH key format")
+		}
+	}
+	for _, task := range in.State.Tasks {
+		if task.ID == "" || !machineIDs[task.Machine] {
+			return fmt.Errorf("migration backup contains a schedule referencing an unknown VPS")
+		}
+	}
+	for _, op := range in.State.Operations {
+		if op.ID == "" || op.MachineID == "" || !machineIDs[op.MachineID] {
+			return fmt.Errorf("migration backup contains an operation referencing an unknown VPS")
+		}
+	}
+	return nil
+}
+
+// RestorePortableSnapshot imports a decrypted, already-authenticated migration payload.
+// It rebinds SSH paths to the current Windows user, restores API keys to Credential Manager,
+// and marks provider state uncertain until a fresh account sync confirms reality.
+func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return fmt.Errorf("application is closing")
+	}
+	if len(e.busy) > 0 || len(e.machineBusy) > 0 {
+		return fmt.Errorf("wait for account synchronization and VPS operations to finish before importing")
+	}
+	for _, op := range e.st.Operations {
+		if activeOperation(op.State) {
+			return fmt.Errorf("reconcile pending operations before importing a migration backup")
+		}
+	}
+	if err := ValidatePortableSnapshot(in); err != nil {
+		return err
+	}
+	cs, ok := e.store.(CredentialStore)
+	if !ok {
+		return fmt.Errorf("this installation cannot restore Windows Credential Manager credentials")
+	}
+	// Stage SSH files and remember prior bytes so an unsuccessful import can roll back.
+	type priorFile struct {
+		path    string
+		data    []byte
+		existed bool
+	}
+	var changedFiles []priorFile
+	rollbackFiles := func() {
+		for i := len(changedFiles) - 1; i >= 0; i-- {
+			f := changedFiles[i]
+			if f.existed {
+				_ = writeSSHMaterial(f.path, string(f.data))
+			} else {
+				_ = os.Remove(f.path)
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return fmt.Errorf("could not locate the current Windows user profile")
+	}
+	sshDir := filepath.Join(home, ".ssh")
+	if err = os.MkdirAll(sshDir, 0700); err != nil {
+		return err
+	}
+	newState := clone(in.State)
+	now := time.Now().UTC()
+	for i := range newState.Accounts {
+		a := &newState.Accounts[i]
+		if !a.Enabled {
+			a.Health = "Disabled"
+		} else {
+			a.Health = "Reconnecting"
+			a.Next = now
+		}
+	}
+	for i := range newState.Machines {
+		m := &newState.Machines[i]
+		m.Uncertain = true
+		m.CooldownNotificationPending = false
+		m.SSHReconnectReady = false
+		// A previous one-shot auto-connect arm is session intent, not a durable
+		// migration setting. Require the user to arm it again after restore.
+		m.AutoReconnectSSH = false
+		m.SSHCertificateExpiresAt = time.Time{} // certificates are short-lived and never migrated
+		m.SSHKnownHostsPath = filepath.Join(sshDir, "known_hosts")
+		if ai := accountIndex(&newState, m.Account); ai >= 0 && !newState.Accounts[ai].Enabled {
+			m.Health = "Account disabled"
+		} else {
+			m.Health = "Reconnect required"
+		}
+		if _, hasKey := in.SSHKeys[m.Account]; hasKey {
+			privatePath, pathErr := accountSSHKeyPath(m.Account)
+			if pathErr != nil {
+				rollbackFiles()
+				return pathErr
+			}
+			for _, path := range []string{privatePath, privatePath + ".pub"} {
+				old, readErr := os.ReadFile(path)
+				if readErr != nil && !os.IsNotExist(readErr) {
+					rollbackFiles()
+					return readErr
+				}
+				changedFiles = append(changedFiles, priorFile{path: path, data: old, existed: readErr == nil})
+			}
+			if err = writeSSHMaterial(privatePath, string(in.SSHKeys[m.Account].Private)); err != nil {
+				rollbackFiles()
+				return err
+			}
+			if err = writeSSHMaterial(privatePath+".pub", string(in.SSHKeys[m.Account].Public)); err != nil {
+				rollbackFiles()
+				return err
+			}
+			m.SSHPrivateKeyPath = privatePath
+			m.SSHCertificatePath = privatePath + "-cert.pub"
+		} else {
+			m.SSHPrivateKeyPath = ""
+			m.SSHCertificatePath = ""
+		}
+	}
+	// Capture every affected credential before changing Credential Manager. A read error
+	// aborts the import because rollback could not otherwise be guaranteed.
+	oldCredentials := map[string]string{}
+	credentialExisted := map[string]bool{}
+	affected := map[string]bool{}
+	for _, account := range e.st.Accounts {
+		affected[account.ID] = true
+	}
+	for aid := range in.Credentials {
+		affected[aid] = true
+	}
+	for aid := range affected {
+		old, loadErr := cs.LoadCredential(aid)
+		if loadErr != nil {
+			rollbackFiles()
+			return fmt.Errorf("could not snapshot existing credential for account %s: %w", aid, loadErr)
+		}
+		if old == "" {
+			old = e.keys[aid]
+		}
+		oldCredentials[aid] = old
+		credentialExisted[aid] = old != ""
+	}
+	rollbackCredentials := func() {
+		for aid := range affected {
+			if credentialExisted[aid] {
+				_ = cs.SaveCredential(aid, oldCredentials[aid])
+			} else {
+				_ = cs.DeleteCredential(aid)
+			}
+		}
+	}
+	newKeys := make(map[string]string, len(in.Credentials))
+	for aid, secret := range in.Credentials {
+		if err = cs.SaveCredential(aid, secret); err != nil {
+			rollbackCredentials()
+			rollbackFiles()
+			return fmt.Errorf("could not restore API credential for account %s: %w", aid, err)
+		}
+		newKeys[aid] = secret
+	}
+	// Remove credentials for workspaces that the imported snapshot replaces.
+	for _, account := range e.st.Accounts {
+		if _, keep := newKeys[account.ID]; !keep {
+			if err = cs.DeleteCredential(account.ID); err != nil {
+				rollbackCredentials()
+				rollbackFiles()
+				return fmt.Errorf("could not remove replaced workspace credential %s: %w", account.ID, err)
+			}
+		}
+	}
+	for i := range newState.Operations {
+		if activeOperation(newState.Operations[i].State) {
+			newState.Operations[i].PreviousState = newState.Operations[i].State
+			newState.Operations[i].State = "INTERRUPTED"
+			newState.Operations[i].Error = "Imported from a migration backup; provider state must be reconciled before another lifecycle action."
+			newState.Operations[i].UpdatedAt = now
+		}
+	}
+	newState.Events = append([]Event{{At: now, Machine: "Application", Action: "Import migration backup", Result: "RESTORED · API credentials imported · provider states marked uncertain"}}, newState.Events...)
+	if err = e.change(func(s *State) error { *s = newState; return nil }); err != nil {
+		rollbackCredentials()
+		rollbackFiles()
+		return err
+	}
+
+	e.keys = newKeys
+	e.runtimeBase = map[string]time.Duration{}
+	e.runtimeAnchor = map[string]time.Time{}
+	for _, m := range e.st.Machines {
+		e.resetRuntimeAnchorLocked(m.ID, now)
+	}
+	return nil
 }
 
 // Backup delegates to the platform SQLite online-backup implementation.

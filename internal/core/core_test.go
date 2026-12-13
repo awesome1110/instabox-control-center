@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -204,8 +205,8 @@ func TestAPIContract(t *testing.T) {
 	var v any
 	e = a.request("fake", http.MethodGet, "/limit", nil, "", &v)
 	var ae *APIError
-	if !errors.As(e, &ae) || Backoff(e) != 180*time.Second {
-		t.Fatal(e)
+	if !errors.As(e, &ae) || Backoff(e) < 179*time.Second || Backoff(e) > 180*time.Second {
+		t.Fatalf("Retry-After was not preserved within the expected one-second precision window: %v", e)
 	}
 }
 func TestPaginationFailClosed(t *testing.T) {
@@ -1104,4 +1105,464 @@ func TestResumeCooldownResponseIsPersistedAsProviderCooldown(t *testing.T) {
 	}
 	s, _ := e.Snapshot()
 	t.Fatalf("resume cooldown was not surfaced: operations=%+v machines=%+v", s.Operations, s.Machines)
+}
+
+func TestPortableSnapshotAndRestoreAcrossUserProfiles(t *testing.T) {
+	oldHome := t.TempDir()
+	t.Setenv("HOME", oldHome)
+	secret := "portable-backup-test-api-key"
+	aid := keyID(secret)
+	state := State{
+		Poll:     30,
+		Light:    true,
+		Accounts: []Account{{ID: aid, Name: "Production", Workspace: "workspace-1", Enabled: true}},
+		Machines: []Machine{{ID: aid + "/machine-1", ProviderID: "machine-1", Account: aid, Name: "prod-web", State: "RUNNING", SSHAlias: "myvps1", SSHHost: "ssh.instabox.sh", SSHPort: 22, SSHUsername: "workspace-user", AutoReconnectSSH: true, SSHReconnectReady: true, CooldownNotificationPending: true, Sessions: []Session{{Start: time.Now().Add(-time.Hour), End: time.Now(), Source: "provider", Confidence: "OBSERVED"}}}},
+		Tasks:    []Task{{ID: "task-1", Machine: aid + "/machine-1", Action: "Pause", Enabled: true, Recurrence: "DAILY", TimeZone: "Asia/Taipei", LocalTime: "23:00"}},
+	}
+	store := &memCredentialStore{memStore: &memStore{s: state}, creds: map[string]string{aid: secret}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privatePath, err := accountSSHKeyPath(aid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-private-material\n-----END OPENSSH PRIVATE KEY-----\n"
+	public := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKeyForPortableBackup test\n"
+	if err := os.WriteFile(privatePath, []byte(private), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privatePath+".pub", []byte(public), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := e.ExportPortableSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Credentials[aid] != secret || string(snapshot.SSHKeys[aid].Private) != private || len(snapshot.State.Tasks) != 1 || len(snapshot.State.Machines) != 1 {
+		t.Fatal("portable snapshot omitted account credentials, SSH key or settings")
+	}
+	e.Close()
+
+	newHome := t.TempDir()
+	t.Setenv("HOME", newHome)
+	destination := &memCredentialStore{memStore: &memStore{}, creds: map[string]string{}}
+	restored, err := New(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if err := restored.RestorePortableSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := restored.Snapshot()
+	if len(got.Accounts) != 1 || len(got.Machines) != 1 || len(got.Tasks) != 1 || got.Poll != 30 || !got.Light {
+		t.Fatalf("settings were not restored: %+v", got)
+	}
+	if got.Machines[0].SSHAlias != "myvps1" || !got.Machines[0].Uncertain || got.Machines[0].SSHPrivateKeyPath == privatePath || got.Machines[0].AutoReconnectSSH || got.Machines[0].SSHReconnectReady || got.Machines[0].CooldownNotificationPending {
+		t.Fatalf("SSH alias/path or provider uncertainty not restored safely: %+v", got.Machines[0])
+	}
+	if destination.creds[aid] != secret {
+		t.Fatal("API credential was not restored")
+	}
+	restoredPrivate, err := os.ReadFile(got.Machines[0].SSHPrivateKeyPath)
+	if err != nil || string(restoredPrivate) != private {
+		t.Fatalf("SSH private key not restored: %v", err)
+	}
+}
+
+func TestPortableSnapshotRequiresEveryAccountCredential(t *testing.T) {
+	secret := "missing-credential-api-key"
+	aid := keyID(secret)
+	store := &memCredentialStore{memStore: &memStore{s: State{Poll: 15, Accounts: []Account{{ID: aid, Name: "Missing", Enabled: true}}}}, creds: map[string]string{}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := e.ExportPortableSnapshot(); err == nil || !strings.Contains(err.Error(), "reconnect") {
+		t.Fatalf("expected incomplete credential export to fail, got %v", err)
+	}
+}
+
+func newReconcileTestEngine(t *testing.T, handler http.HandlerFunc, op Operation) (*Engine, string, string) {
+	t.Helper()
+	key := "reconcile-test-key"
+	aid := keyID(key)
+	store := &memCredentialStore{
+		memStore: &memStore{s: State{
+			Poll:     15,
+			Accounts: []Account{{ID: aid, Name: "Test workspace", Enabled: true, Health: "Connected"}},
+			Machines: []Machine{{ID: aid + "/m1", ProviderID: "m1", Account: aid, Name: "test-vps", State: "RUNNING"}},
+		}},
+		creds: map[string]string{aid: key},
+	}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-e.recoveryDone
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	e.api.base = srv.URL + "/v1"
+	if op.ID != "" {
+		op.AccountID = aid
+		op.MachineID = aid + "/m1"
+		op.ProviderMachineID = "m1"
+		if op.CreatedAt.IsZero() {
+			op.CreatedAt = time.Now().Add(-time.Minute)
+		}
+		if op.UpdatedAt.IsZero() {
+			op.UpdatedAt = time.Now()
+		}
+		e.mu.Lock()
+		if err := e.change(func(s *State) error { s.Operations = append(s.Operations, op); return nil }); err != nil {
+			e.mu.Unlock()
+			e.Close()
+			t.Fatal(err)
+		}
+		e.mu.Unlock()
+	}
+	t.Cleanup(e.Close)
+	return e, aid, key
+}
+
+func waitForOperationState(t *testing.T, e *Engine, opID, want string) Operation {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := e.Snapshot()
+		for _, op := range s.Operations {
+			if op.ID == opID && op.State == want {
+				return op
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s, _ := e.Snapshot()
+	t.Fatalf("operation %s did not reach %s: %+v", opID, want, s.Operations)
+	return Operation{}
+}
+
+func TestReconcileAmbiguousSubmissionNeverReplaysLifecyclePOST(t *testing.T) {
+	var posts atomic.Int32
+	e, _, _ := newReconcileTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			t.Errorf("ambiguous operation must never be replayed: %s", r.URL.Path)
+			w.WriteHeader(202)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"running"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}, Operation{ID: "op-ambiguous", Action: "Pause", State: "RECONCILIATION_REQUIRED", IdempotencyKey: "same-idempotency-key", SubmissionPhaseKnown: true, SubmissionAttempted: true})
+	if err := e.ReconcileOperation("op-ambiguous"); err != nil {
+		t.Fatal(err)
+	}
+	waitForOperationState(t, e, "op-ambiguous", "RECONCILIATION_REQUIRED")
+	if posts.Load() != 0 {
+		t.Fatalf("lifecycle POST count=%d, want 0", posts.Load())
+	}
+}
+
+func TestReconcileAmbiguousSubmissionCompletesFromProviderTargetState(t *testing.T) {
+	var posts atomic.Int32
+	e, _, _ := newReconcileTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			t.Errorf("reconciliation unexpectedly sent POST")
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"suspended"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}, Operation{ID: "op-target", Action: "Pause", State: "INTERRUPTED", IdempotencyKey: "idem", SubmissionPhaseKnown: true, SubmissionAttempted: true})
+	if err := e.ReconcileOperation("op-target"); err != nil {
+		t.Fatal(err)
+	}
+	waitForOperationState(t, e, "op-target", "SUCCEEDED")
+	if posts.Load() != 0 {
+		t.Fatalf("lifecycle POST count=%d, want 0", posts.Load())
+	}
+}
+
+func TestReconcileTracksProviderOperationIDFromMachineDetails(t *testing.T) {
+	var posts atomic.Int32
+	e, _, _ := newReconcileTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			t.Errorf("reconciliation unexpectedly sent POST")
+		}
+		switch r.URL.Path {
+		case "/v1/machines/m1":
+			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"suspended","operationId":"op-provider"}`))
+		case "/v1/operations/op-provider":
+			w.Write([]byte(`{"id":"op-provider","machineId":"m1","type":"suspend","state":"succeeded"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}, Operation{ID: "op-linked", Action: "Pause", State: "INTERRUPTED", SubmissionPhaseKnown: true, SubmissionAttempted: true})
+	if err := e.ReconcileOperation("op-linked"); err != nil {
+		t.Fatal(err)
+	}
+	waitForOperationState(t, e, "op-linked", "SUCCEEDED")
+	s, _ := e.Snapshot()
+	if s.Operations[0].ProviderID != "op-provider" {
+		t.Fatalf("provider operation ID not recovered: %+v", s.Operations[0])
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("lifecycle POST count=%d, want 0", posts.Load())
+	}
+}
+
+func TestResolveAmbiguousOperationAsNotAppliedRequiresFreshSourceState(t *testing.T) {
+	e, _, _ := newReconcileTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"running"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}, Operation{ID: "op-close", Action: "Pause", State: "RECONCILIATION_REQUIRED", SubmissionPhaseKnown: true, SubmissionAttempted: true})
+	if err := e.ResolveOperation("op-close", "NOT_APPLIED"); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := e.Snapshot()
+	if len(s.Operations) != 1 || s.Operations[0].State != "NOT_APPLIED" {
+		t.Fatalf("operation was not closed: %+v", s.Operations)
+	}
+}
+
+func TestWorkspaceRateLimitIsolatedAndBlocksWritesForOnlyThatWorkspace(t *testing.T) {
+	keyA, keyB := "workspace-key-a", "workspace-key-b"
+	aidA, aidB := keyID(keyA), keyID(keyB)
+	state := State{Poll: 15,
+		Accounts: []Account{{ID: aidA, Name: "A", Enabled: true}, {ID: aidB, Name: "B", Enabled: true}},
+		Machines: []Machine{{ID: aidA + "/m1", ProviderID: "m1", Account: aidA, Name: "A VPS", State: "RUNNING"}, {ID: aidB + "/m1", ProviderID: "m1", Account: aidB, Name: "B VPS", State: "RUNNING"}},
+	}
+	store := &memCredentialStore{memStore: &memStore{s: state}, creds: map[string]string{aidA: keyA, aidB: keyB}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.recordAccountAPIError(aidA, &APIError{Status: 429, Code: "rate_limited", RetryAfter: 45 * time.Second})
+	if _, err := e.credentialForSubmission(aidA); err == nil || !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("workspace A write was not blocked: %v", err)
+	}
+	if key, err := e.credentialForSubmission(aidB); err != nil || key != keyB {
+		t.Fatalf("workspace B was incorrectly throttled: key=%q err=%v", key, err)
+	}
+	s, _ := e.Snapshot()
+	if !s.Accounts[0].RateLimitedUntil.After(time.Now()) || !s.Accounts[1].RateLimitedUntil.IsZero() {
+		t.Fatalf("rate limit was not isolated by workspace: %+v", s.Accounts)
+	}
+}
+
+func TestStartupRecoveryUsesReadOnlyCheckForAmbiguousLegacySubmission(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			t.Errorf("startup recovery replayed an ambiguous lifecycle POST")
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"running"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	key := "startup-recovery-key"
+	aid := keyID(key)
+	store := &memCredentialStore{memStore: &memStore{s: State{Poll: 15,
+		Accounts:   []Account{{ID: aid, Name: "Startup workspace", Enabled: true}},
+		Machines:   []Machine{{ID: aid + "/m1", ProviderID: "m1", Account: aid, Name: "startup-vps", State: "RUNNING"}},
+		Operations: []Operation{{ID: "legacy-ambiguous", AccountID: aid, MachineID: aid + "/m1", ProviderMachineID: "m1", Action: "Pause", State: "SUBMITTING", IdempotencyKey: "old-idem", SubmissionPhaseKnown: true, SubmissionAttempted: true}},
+	}}, creds: map[string]string{aid: key}}
+	api := NewAPI()
+	api.base = server.URL + "/v1"
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	waitForOperationState(t, e, "legacy-ambiguous", "RECONCILIATION_REQUIRED")
+	if posts.Load() != 0 {
+		t.Fatalf("startup recovery sent %d lifecycle POSTs, want 0", posts.Load())
+	}
+}
+
+func TestStartupRecoveryCanContinueOnlyWhenDurablePhaseProvesNotSubmitted(t *testing.T) {
+	var posts atomic.Int32
+	var machineReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1":
+			if machineReads.Add(1) == 1 {
+				w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"running"}`))
+			} else {
+				w.Write([]byte(`{"id":"m1","name":"startup-vps","state":"suspended"}`))
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m1/suspend":
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			w.Write([]byte(`{"id":"op-startup","machineId":"m1","type":"suspend","state":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op-startup":
+			w.Write([]byte(`{"id":"op-startup","machineId":"m1","type":"suspend","state":"succeeded"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	key := "startup-safe-key"
+	aid := keyID(key)
+	store := &memCredentialStore{memStore: &memStore{s: State{Poll: 15,
+		Accounts:   []Account{{ID: aid, Name: "Startup workspace", Enabled: true}},
+		Machines:   []Machine{{ID: aid + "/m1", ProviderID: "m1", Account: aid, Name: "startup-vps", State: "RUNNING"}},
+		Operations: []Operation{{ID: "not-yet-submitted", AccountID: aid, MachineID: aid + "/m1", ProviderMachineID: "m1", Action: "Pause", State: "VALIDATING", IdempotencyKey: "fresh-idem", SubmissionPhaseKnown: true, SubmissionAttempted: false}},
+	}}, creds: map[string]string{aid: key}}
+	api := NewAPI()
+	api.base = server.URL + "/v1"
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	waitForOperationState(t, e, "not-yet-submitted", "SUCCEEDED")
+	if posts.Load() != 1 {
+		t.Fatalf("safe pre-submit recovery sent %d lifecycle POSTs, want exactly 1", posts.Load())
+	}
+}
+
+func TestStartupRecoversLegacyAmbiguousOperationWithoutReplay(t *testing.T) {
+	key := "legacy-recovery-key"
+	aid := keyID(key)
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			t.Errorf("startup recovery must never replay a lifecycle POST: %s", r.URL.Path)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m1" {
+			w.Write([]byte(`{"id":"m1","name":"test-vps","state":"suspended"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	store := &memCredentialStore{
+		memStore: &memStore{s: State{
+			Poll:     15,
+			Accounts: []Account{{ID: aid, Name: "Legacy workspace", Enabled: true}},
+			Machines: []Machine{{ID: aid + "/m1", ProviderID: "m1", Account: aid, Name: "test-vps", State: "RUNNING"}},
+			// This mirrors a v0.9.1 record: it has no durable submission-phase marker.
+			Operations: []Operation{{ID: "legacy-op", AccountID: aid, MachineID: aid + "/m1", ProviderMachineID: "m1", Action: "Pause", State: "SUBMITTED", IdempotencyKey: "legacy-idem", CreatedAt: time.Now().Add(-time.Minute)}},
+		}},
+		creds: map[string]string{aid: key},
+	}
+	api := NewAPI()
+	api.base = srv.URL + "/v1"
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	waitForOperationState(t, e, "legacy-op", "SUCCEEDED")
+	if posts.Load() != 0 {
+		t.Fatalf("startup recovery sent %d lifecycle POSTs; want zero", posts.Load())
+	}
+	state, _ := e.Snapshot()
+	if len(state.Events) == 0 || !strings.Contains(strings.ToLower(state.Operations[0].Error), "verified") {
+		t.Fatalf("startup recovery did not record the read-only verification: %+v", state.Operations)
+	}
+}
+
+func TestAPIReadRetriesTransientErrorsButNeverRetriesLifecycleWrites(t *testing.T) {
+	var readCalls, writeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/flaky-read":
+			if readCalls.Add(1) < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write([]byte(`{"error":{"code":"temporary","message":"try again","retryable":true}}`))
+				return
+			}
+			w.Write([]byte(`{"ok":true}`))
+		case "/v1/lifecycle-write":
+			writeCalls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"error":{"code":"temporary","message":"do not replay","retryable":true}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a := NewAPI()
+	a.base = srv.URL + "/v1"
+	var result map[string]bool
+	if err := a.request("workspace-a", http.MethodGet, "/flaky-read", nil, "", &result); err != nil {
+		t.Fatal(err)
+	}
+	if readCalls.Load() != 3 {
+		t.Fatalf("safe GET attempts=%d, want 3", readCalls.Load())
+	}
+	if err := a.request("workspace-a", http.MethodPost, "/lifecycle-write", map[string]string{"action": "pause"}, "idem-1", nil); err == nil {
+		t.Fatal("expected lifecycle write error")
+	}
+	if writeCalls.Load() != 1 {
+		t.Fatalf("non-idempotent POST attempts=%d, want 1", writeCalls.Load())
+	}
+}
+
+func TestAPIRateLimitIsScopedToWorkspaceKey(t *testing.T) {
+	var callsA, callsB atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-API-Key") {
+		case "key-a":
+			callsA.Add(1)
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"code":"rate_limited","message":"wait","retryAfterSeconds":60}}`))
+		case "key-b":
+			callsB.Add(1)
+			w.Write([]byte(`{"ok":true}`))
+		default:
+			http.Error(w, "unexpected key", http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+	a := NewAPI()
+	a.base = srv.URL + "/v1"
+	var v map[string]bool
+	if err := a.request("key-a", http.MethodGet, "/test", nil, "", &v); err == nil {
+		t.Fatal("workspace A should be rate limited")
+	}
+	until := a.RateLimitUntil("key-a")
+	if !until.After(time.Now()) {
+		t.Fatalf("workspace A rate-limit deadline missing: %v", until)
+	}
+	if !a.RateLimitUntil("key-b").IsZero() {
+		t.Fatal("workspace B inherited workspace A rate limit")
+	}
+	if err := a.request("key-a", http.MethodGet, "/test", nil, "", &v); err == nil {
+		t.Fatal("active workspace A rate limit was ignored")
+	}
+	if callsA.Load() != 1 {
+		t.Fatalf("workspace A sent %d network requests, want 1", callsA.Load())
+	}
+	if err := a.request("key-b", http.MethodGet, "/test", nil, "", &v); err != nil {
+		t.Fatalf("workspace B was blocked by workspace A: %v", err)
+	}
+	if callsB.Load() != 1 {
+		t.Fatalf("workspace B request count=%d, want 1", callsB.Load())
+	}
 }

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"instabox.local/controlcenter/internal/core"
+	"instabox.local/controlcenter/internal/portable"
 	"instabox.local/controlcenter/internal/sshconfig"
+	"instabox.local/controlcenter/internal/startup"
 	"instabox.local/controlcenter/internal/winstore"
 	"math"
 	"os"
@@ -127,6 +129,7 @@ type UI struct {
 	dir                                                         string
 	hwnd                                                        uintptr
 	page, filter, query, selected, name, key, focus, notice     string
+	backupPassphrase, backupPassphraseConfirm                   string
 	sshAlias, sshQuery, sshConfigPath                           string
 	scheduleTime, scheduleZone, scheduleDays                    string
 	metricsRaw, metricsError, metricsMachine                    string
@@ -140,6 +143,7 @@ type UI struct {
 	selectedIDs                                                 map[string]bool
 	sortByRuntime                                               bool
 	trayAdded, exitRequested, startHidden, notificationsEnabled bool
+	startAtLogin, startMinimizedAtLogin                         bool
 	lastOpStates                                                map[string]string
 	scroll                                                      int
 	hits                                                        []hit
@@ -194,6 +198,8 @@ func main() {
 	}
 	ui = &UI{e: e, dir: s.Dir, page: "Overview", filter: "ALL", fonts: map[string]uintptr{}, uiMsg: make(chan string, 32), live: true, liveActionsEnabled: liveActions, selectedIDs: map[string]bool{}, startHidden: startHidden, notificationsEnabled: true, lastOpStates: map[string]string{}, cooldownSSHBusy: map[string]bool{}, userScale: 1.0, dpi: 96, scale: 1.0, sshConfigPath: sshconfig.DefaultConfigPath(), scheduleTime: "09:00", scheduleZone: "Local", scheduleDays: "MON,WED,FRI", metricsSince: 15 * time.Minute}
 	ui.loadUIScale()
+	ui.loadNotificationSetting()
+	ui.loadStartupSetting()
 	if err = ui.run(); err != nil {
 		alert(0, err.Error())
 	}
@@ -220,6 +226,45 @@ func chooseSQLiteFile(owner uintptr, initialDir string) string {
 		return ""
 	}
 	return syscall.UTF16ToString(file)
+}
+
+func choosePortableBackupFile(owner uintptr, initialDir string, save bool) string {
+	filter := utf16.Encode([]rune("InstaBox encrypted migration backup (*.ibccbackup)\x00*.ibccbackup\x00All files\x00*.*\x00\x00"))
+	file := make([]uint16, 32768)
+	titleText := "Select encrypted InstaBox migration backup"
+	if save {
+		titleText = "Save encrypted InstaBox migration backup"
+	}
+	title, _ := syscall.UTF16PtrFromString(titleText)
+	initial, _ := syscall.UTF16PtrFromString(initialDir)
+	ext, _ := syscall.UTF16PtrFromString("ibccbackup")
+	flags := uint32(0x80000 | 0x800) // explorer + path must exist
+	if save {
+		flags |= 0x2
+	} else {
+		flags |= 0x1000 | 0x8
+	} // overwrite prompt OR file must exist + read-only check
+	of := openFileName{StructSize: uint32(unsafe.Sizeof(openFileName{})), Owner: owner, Filter: &filter[0], FilterIndex: 1, File: &file[0], MaxFile: uint32(len(file)), InitialDir: initial, Title: title, Flags: flags, DefExt: ext}
+	procName := "GetOpenFileNameW"
+	if save {
+		procName = "GetSaveFileNameW"
+	}
+	proc := syscall.NewLazyDLL("comdlg32.dll").NewProc(procName)
+	ok, _, _ := proc.Call(uintptr(unsafe.Pointer(&of)))
+	runtime.KeepAlive(filter)
+	runtime.KeepAlive(file)
+	runtime.KeepAlive(title)
+	runtime.KeepAlive(initial)
+	runtime.KeepAlive(ext)
+	runtime.KeepAlive(of)
+	if ok == 0 {
+		return ""
+	}
+	path := syscall.UTF16ToString(file)
+	if save && !strings.HasSuffix(strings.ToLower(path), ".ibccbackup") {
+		path += ".ibccbackup"
+	}
+	return path
 }
 
 func (a *UI) tray(action uint32, title, message string) bool {
@@ -305,7 +350,7 @@ func (a *UI) run() error {
 	if screenH > 0 && windowH > screenH*88/100 {
 		windowH = screenH * 88 / 100
 	}
-	h := call(u, "CreateWindowExW", 0, P(unsafe.Pointer(class)), W("InstaBox Control Center | Go 0.8.0"), 0x10CF0000, 0x80000000, 0x80000000, windowW, windowH, 0, 0, inst, 0)
+	h := call(u, "CreateWindowExW", 0, P(unsafe.Pointer(class)), W("InstaBox Control Center | Go "+core.Version), 0x10CF0000, 0x80000000, 0x80000000, windowW, windowH, 0, 0, inst, 0)
 	if h == 0 {
 		return fmt.Errorf("window creation failed")
 	}
@@ -421,7 +466,12 @@ func wnd(h uintptr, m uint32, w, l uintptr) uintptr {
 	case 0x0113:
 		select {
 		case msg := <-a.uiMsg:
-			if strings.HasPrefix(msg, "METRICS|") {
+			if strings.HasPrefix(msg, "MIGRATION_SSH|") {
+				parts := strings.SplitN(msg, "|", 4)
+				if len(parts) == 4 {
+					a.notice = fmt.Sprintf("Migration complete: %s SSH aliases refreshed, %s failed. %s", parts[1], parts[2], parts[3])
+				}
+			} else if strings.HasPrefix(msg, "METRICS|") {
 				parts := strings.SplitN(msg, "|", 4)
 				a.metricsBusy = false
 				if len(parts) == 4 {
@@ -529,6 +579,10 @@ func (a *UI) char(c uint16) {
 		p = &a.name
 	case "key":
 		p = &a.key
+	case "backupPassphrase":
+		p = &a.backupPassphrase
+	case "backupPassphraseConfirm":
+		p = &a.backupPassphraseConfirm
 	case "sshAlias":
 		p = &a.sshAlias
 	case "sshSearch":
@@ -590,6 +644,44 @@ func (a *UI) loadUIScale() {
 func (a *UI) saveUIScale() error {
 	value := strconv.FormatFloat(a.userScale, 'f', 2, 64)
 	return os.WriteFile(filepath.Join(a.dir, "ui-scale.txt"), []byte(value+"\n"), 0600)
+}
+func (a *UI) loadNotificationSetting() {
+	b, err := os.ReadFile(filepath.Join(a.dir, "notifications-enabled.txt"))
+	if err != nil {
+		return
+	}
+	a.notificationsEnabled = strings.TrimSpace(string(b)) != "false"
+}
+func (a *UI) saveNotificationSetting() error {
+	value := "true\n"
+	if !a.notificationsEnabled {
+		value = "false\n"
+	}
+	return os.WriteFile(filepath.Join(a.dir, "notifications-enabled.txt"), []byte(value), 0600)
+}
+
+// loadStartupSetting reads the current user's Run registry entry. The registry
+// is the source of truth, so the Settings page reflects what Windows will run.
+func (a *UI) loadStartupSetting() {
+	enabled, minimized, err := startup.Current()
+	if err != nil {
+		a.notice = "Could not read Windows startup setting: " + err.Error()
+		return
+	}
+	a.startAtLogin = enabled
+	a.startMinimizedAtLogin = minimized
+}
+
+func (a *UI) applyStartupSetting(enabled, minimized bool) error {
+	if minimized && !enabled {
+		return fmt.Errorf("enable Run at Windows startup before selecting minimized startup")
+	}
+	if err := startup.Set(enabled, minimized); err != nil {
+		return err
+	}
+	a.startAtLogin = enabled
+	a.startMinimizedAtLogin = minimized
+	return nil
 }
 func (a *UI) clearFonts() {
 	for _, f := range a.fonts {
@@ -733,7 +825,7 @@ func (a *UI) input(x, y, w int, label, value, focus string) {
 	a.text(x, y, w, 24, 12, true, a.palette.muted, label)
 	a.roundBox(x, y+26, w, 36, 7, a.palette.panel, a.palette.edge)
 	v := value
-	if focus == "key" {
+	if focus == "key" || focus == "backupPassphrase" || focus == "backupPassphraseConfirm" {
 		v = strings.Repeat("•", len([]rune(value)))
 	}
 	if a.focus == focus {
@@ -1347,7 +1439,9 @@ func (a *UI) accounts(s core.State, x, y, w int) {
 		a.text(x+12, y, w/4-12, 25, 14, true, p.fg, ac.Name)
 		a.text(x+12, y+24, w/4-12, 22, 10, false, p.muted, ac.ID[:min(16, len(ac.ID))])
 		health := ac.Health
-		if !ac.Enabled {
+		if ac.RateLimitedUntil.After(time.Now().UTC()) {
+			health = "RATE LIMITED · until " + ac.RateLimitedUntil.Local().Format("15:04:05 MST")
+		} else if !ac.Enabled {
 			health = "Disabled · " + health
 		}
 		a.text(x+w/4, y, w/3-45, 51, 12, false, p.muted, health)
@@ -1883,7 +1977,7 @@ func (a *UI) tasks(s core.State, x, y, w int) {
 
 func (a *UI) operations(s core.State, x, y, w int) {
 	p := a.palette
-	a.text(x, y, w, 34, 13, false, p.muted, "Every live pause/resume is persisted before submission, tracked by provider operation ID, and verified against the final machine state.")
+	a.text(x, y, w, 34, 13, false, p.muted, "Every live pause/resume is persisted before submission. Interrupted requests are reconciled read-only; uncertain requests are never replayed automatically.")
 	y += 42
 	if len(s.Operations) == 0 {
 		a.panel(x, y, w, 76)
@@ -1922,10 +2016,21 @@ func (a *UI) operations(s core.State, x, y, w int) {
 		if op.Error != "" {
 			a.text(x+12, y+49, w-220, 24, 10, false, p.amber, op.Error)
 		}
-		if op.State == "INTERRUPTED" || op.State == "RECONCILIATION_REQUIRED" || op.State == "TIMED_OUT" || op.State == "WAITING_FOR_PROVIDER" {
-			a.button(x+w-194, y+42, 182, 30, "Reconcile / retry safely", false, func() {
-				a.result(a.e.ReconcileOperation(op.ID), "Reconciliation started; same provider operation/idempotency key will be used.")
+		if op.State == "INTERRUPTED" || op.State == "RECONCILIATION_REQUIRED" || op.State == "TIMED_OUT" || op.State == "WAITING_FOR_PROVIDER" || op.State == "RECONCILING" {
+			buttonW := 132
+			if op.ProviderID == "" && (op.State == "INTERRUPTED" || op.State == "RECONCILIATION_REQUIRED") {
+				buttonW = 112
+			}
+			a.button(x+w-buttonW-12, y+42, buttonW, 30, "Check status", false, func() {
+				a.result(a.e.ReconcileOperation(op.ID), "Read-only provider reconciliation started. No pause/resume request will be replayed.")
 			})
+			if op.ProviderID == "" && (op.State == "INTERRUPTED" || op.State == "RECONCILIATION_REQUIRED") {
+				a.button(x+w-252, y+42, 126, 30, "Close as not applied", false, func() {
+					a.ask("This will make a fresh provider machine read. The operation can only be closed as NOT APPLIED if the VPS still has the original state and the provider exposes no active operation ID. No lifecycle request will be sent.", func() {
+						a.result(a.e.ResolveOperation(op.ID, "NOT_APPLIED"), "Ambiguous operation closed after provider verification. You may create a new action separately.")
+					})
+				})
+			}
 		}
 		y += 84
 	}
@@ -2011,6 +2116,138 @@ func (a *UI) reports(s core.State, x, y, w int) {
 		y += 38
 	}
 }
+func (a *UI) exportFullBackup() {
+	pass, confirm := a.backupPassphrase, a.backupPassphraseConfirm
+	a.backupPassphrase, a.backupPassphraseConfirm, a.focus = "", "", ""
+	if err := portable.ValidatePassphrase(pass); err != nil {
+		a.result(err, "")
+		return
+	}
+	if pass != confirm {
+		a.result(fmt.Errorf("backup passphrases do not match"), "")
+		return
+	}
+	path := choosePortableBackupFile(a.hwnd, a.dir, true)
+	if path == "" {
+		return
+	}
+	snapshot, err := a.e.ExportPortableSnapshot()
+	if err != nil {
+		a.result(err, "")
+		return
+	}
+	bundle := portable.Bundle{Format: portable.Format, Schema: portable.Schema, AppVersion: core.Version, CreatedAt: time.Now().UTC(), Snapshot: snapshot, UI: portable.UISettings{Scale: a.userScale, NotificationsEnabled: a.notificationsEnabled, StartupEnabled: a.startAtLogin, StartMinimized: a.startMinimizedAtLogin}}
+	if err = portable.WriteFile(path, bundle, pass); err != nil {
+		a.result(err, "")
+		return
+	}
+	_, summary, err := portable.InspectFile(path, pass)
+	if err != nil {
+		a.result(fmt.Errorf("backup was written but final verification failed: %w", err), "Do not rely on this file until it verifies.")
+		return
+	}
+	message := fmt.Sprintf("Encrypted backup created and reopened successfully. Version %s · %d accounts · %d VPS · %d SSH identities · %d schedules · %d operations · %s", summary.AppVersion, summary.AccountCount, summary.MachineCount, summary.SSHIdentityCount, summary.ScheduleCount, summary.OperationCount, summary.CreatedAt.Local().Format("2006-01-02 15:04:05 MST"))
+	a.result(nil, message+" · "+path)
+}
+
+func (a *UI) importFullBackup() {
+	pass := a.backupPassphrase
+	a.backupPassphrase, a.backupPassphraseConfirm, a.focus = "", "", ""
+	if err := portable.ValidatePassphrase(pass); err != nil {
+		a.result(err, "")
+		return
+	}
+	path := choosePortableBackupFile(a.hwnd, a.dir, false)
+	if path == "" {
+		return
+	}
+	bundle, summary, err := portable.InspectFile(path, pass)
+	if err != nil {
+		a.result(err, "")
+		return
+	}
+	preview := fmt.Sprintf("RESTORE PREVIEW\nBackup version: %s · schema %d\nCreated: %s\nAccounts: %d\nVPS records: %d\nSSH identities: %d\nSchedules: %d\nOperations: %d\nFile size: %.1f KB\n\nThe backup authentication tag and required account/SSH secrets have been verified. Import will mark provider states uncertain and keep live-write authorization OFF.", summary.AppVersion, summary.Schema, summary.CreatedAt.Local().Format("2006-01-02 15:04:05 MST"), summary.AccountCount, summary.MachineCount, summary.SSHIdentityCount, summary.ScheduleCount, summary.OperationCount, float64(summary.SizeBytes)/1024)
+	a.ask(preview+"\n\nProceed? A full encrypted safety backup of the current accounts/secrets and a SQLite safety copy must be created before import.", func() {
+		// Export a full safety snapshot first; if current credentials/SSH material are incomplete, abort rather than make rollback impossible.
+		safetySnapshot, safetyErr := a.e.ExportPortableSnapshot()
+		if safetyErr != nil {
+			a.result(fmt.Errorf("could not create a complete safety snapshot; import cancelled: %w", safetyErr), "")
+			return
+		}
+		stamp := time.Now().Format("20060102-150405")
+		safetyFull := filepath.Join(a.dir, "pre-migration-import-"+stamp+".ibccbackup")
+		safetyBundle := portable.Bundle{Format: portable.Format, Schema: portable.Schema, AppVersion: core.Version, CreatedAt: time.Now().UTC(), Snapshot: safetySnapshot, UI: portable.UISettings{Scale: a.userScale, NotificationsEnabled: a.notificationsEnabled, StartupEnabled: a.startAtLogin, StartMinimized: a.startMinimizedAtLogin}}
+		if safetyErr = portable.WriteFile(safetyFull, safetyBundle, pass); safetyErr != nil {
+			a.result(fmt.Errorf("could not create encrypted safety backup; import cancelled: %w", safetyErr), "")
+			return
+		}
+		if _, _, safetyErr = portable.InspectFile(safetyFull, pass); safetyErr != nil {
+			a.result(fmt.Errorf("safety backup failed verification; import cancelled: %w", safetyErr), "")
+			return
+		}
+		safetyDB := filepath.Join(a.dir, "pre-migration-import-"+stamp+".sqlite3")
+		if safetyErr = a.e.Backup(safetyDB); safetyErr != nil {
+			a.result(fmt.Errorf("could not create SQLite safety backup; import cancelled: %w", safetyErr), "Encrypted safety backup retained: "+safetyFull)
+			return
+		}
+		if err := a.e.RestorePortableSnapshot(bundle.Snapshot); err != nil {
+			a.result(fmt.Errorf("migration restore failed; current state was rolled back where possible: %w", err), "Safety backups: "+safetyFull+" and "+safetyDB)
+			return
+		}
+		a.userScale = bundle.UI.Scale
+		a.updateScale()
+		if err := a.saveUIScale(); err != nil {
+			a.notice = "Migration restored, but UI scale could not be saved: " + err.Error()
+		}
+		a.notificationsEnabled = bundle.UI.NotificationsEnabled
+		if err := a.saveNotificationSetting(); err != nil {
+			a.notice = "Migration restored, but notification preference could not be saved: " + err.Error()
+		}
+		if err := a.applyStartupSetting(bundle.UI.StartupEnabled, bundle.UI.StartMinimized); err != nil {
+			a.notice = "Migration restored, but Windows startup preference could not be applied: " + err.Error()
+		}
+		a.liveActionsEnabled = false // never import a prior session's live-write authorization
+		a.selected, a.query, a.selectedAccount, a.key, a.name = "", "", "", "", ""
+		a.selectedIDs = map[string]bool{}
+		a.clearFonts()
+		machines := append([]core.Machine(nil), bundle.Snapshot.State.Machines...)
+		enabled := map[string]bool{}
+		for _, account := range bundle.Snapshot.State.Accounts {
+			enabled[account.ID] = account.Enabled
+		}
+		aliases := 0
+		for _, m := range machines {
+			if m.SSHAlias != "" && enabled[m.Account] {
+				aliases++
+			}
+		}
+		if aliases == 0 {
+			a.notice = "Migration restored and verified. Provider states will be synchronized. Full safety backup: " + safetyFull
+			return
+		}
+		a.notice = fmt.Sprintf("Migration restored. Rebuilding %d enabled SSH aliases and refreshing short-lived certificates…", aliases)
+		go func() {
+			refreshed, failed := 0, 0
+			var firstErr string
+			for _, m := range machines {
+				if m.SSHAlias == "" || !enabled[m.Account] {
+					continue
+				}
+				if err := a.e.GenerateSSHConfig(m.ID, m.SSHAlias, a.sshConfigPath); err != nil {
+					failed++
+					if firstErr == "" {
+						firstErr = m.Name + ": " + err.Error()
+					}
+				} else {
+					refreshed++
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			a.uiMsg <- fmt.Sprintf("MIGRATION_SSH|%d|%d|%s", refreshed, failed, firstErr)
+		}()
+	})
+}
+
 func (a *UI) settings(s core.State, x, y, w int) {
 	p := a.palette
 	y -= a.scroll
@@ -2044,21 +2281,21 @@ func (a *UI) settings(s core.State, x, y, w int) {
 		a.button(x+i*110, y+60, 100, 38, fmt.Sprintf("%d sec", n), s.Poll == n, func() { a.result(a.e.SetPoll(n), "Polling interval saved") })
 	}
 	y += 126
-	a.text(x, y, w, 32, 18, true, p.fg, "Local data and backup")
+	a.text(x, y, w, 32, 18, true, p.fg, "Local data and database-only backup")
 	a.text(x, y+32, w, 25, 12, false, p.muted, a.dir)
 	a.button(x, y+65, 180, 38, "Open data folder", false, func() { call(syscall.NewLazyDLL("shell32.dll"), "ShellExecuteW", a.hwnd, W("open"), W(a.dir), 0, 0, 1) })
 	if bs, ok := any(a.e).(interface{ Backup(string) error }); ok {
-		a.button(x+192, y+65, 180, 38, "Create database backup", true, func() {
+		a.button(x+192, y+65, 180, 38, "Create database-only backup", true, func() {
 			path := filepath.Join(a.dir, "backup-"+time.Now().Format("20060102-150405")+".sqlite3")
 			a.result(bs.Backup(path), "Database backup created: "+path)
 		})
 	}
-	a.button(x+384, y+65, 180, 38, "Restore database backup", false, func() {
+	a.button(x+384, y+65, 180, 38, "Restore database-only backup", false, func() {
 		path := chooseSQLiteFile(a.hwnd, a.dir)
 		if path == "" {
 			return
 		}
-		a.ask("Restore from "+path+"? This replaces the current local database. A safety backup of the current database will be created first. Pending operations must be reconciled. API keys are not in the backup and will be reloaded from Windows Credential Manager.", func() {
+		a.ask("Restore from "+path+"? This replaces the current local database. A safety backup of the current database will be created first. Pending operations must be reconciled. This database-only backup does not contain API keys; use Full migration backup to move accounts and SSH credentials to a new Windows installation.", func() {
 			safety := filepath.Join(a.dir, "pre-restore-"+time.Now().Format("20060102-150405")+".sqlite3")
 			if err := a.e.Backup(safety); err != nil {
 				a.result(err, "Could not create safety backup; restore cancelled.")
@@ -2074,6 +2311,15 @@ func (a *UI) settings(s core.State, x, y, w int) {
 		})
 	})
 	y += 122
+	a.text(x, y, w, 32, 18, true, p.fg, "Full migration backup · encrypted portable file")
+	a.text(x, y+30, w, 42, 12, false, p.muted, "Includes all accounts, API keys, real VPS settings, SSH aliases and private keys, schedules, runtime history, theme, display, notifications and Windows startup preferences. Short-lived SSH certificates are reissued after import.")
+	colW := (w - 18) / 2
+	a.input(x, y+78, colW, "Backup passphrase (12+ characters)", a.backupPassphrase, "backupPassphrase")
+	a.input(x+colW+18, y+78, colW, "Confirm passphrase for export", a.backupPassphraseConfirm, "backupPassphraseConfirm")
+	a.button(x, y+151, 210, 38, "Export full encrypted backup", true, func() { a.exportFullBackup() })
+	a.button(x+222, y+151, 210, 38, "Import full encrypted backup", false, func() { a.importFullBackup() })
+	a.text(x, y+196, w, 34, 11, false, p.amber, "Keep the backup file and passphrase separately. If you lose the passphrase, the encrypted backup cannot be recovered.")
+	y += 246
 	a.text(x, y, w, 32, 18, true, p.fg, "Notifications and background operation")
 	label := "Notifications ON"
 	if !a.notificationsEnabled {
@@ -2086,9 +2332,47 @@ func (a *UI) settings(s core.State, x, y, w int) {
 		} else {
 			a.notice = "Desktop notifications disabled"
 		}
+		if err := a.saveNotificationSetting(); err != nil {
+			a.notice = "Notification preference could not be saved: " + err.Error()
+		}
 	})
 	a.text(x+185, y+38, w-185, 36, 12, false, p.muted, "Close hides the dashboard to the system tray; Exit from the tray menu stops monitoring.")
 	y += 92
+	a.text(x, y, w, 32, 18, true, p.fg, "Windows startup")
+	runLabel := "Run at Windows startup: OFF"
+	if a.startAtLogin {
+		runLabel = "Run at Windows startup: ON"
+	}
+	a.button(x, y+38, 245, 38, runLabel, a.startAtLogin, func() {
+		next := !a.startAtLogin
+		if err := a.applyStartupSetting(next, a.startMinimizedAtLogin && next); err != nil {
+			a.notice = "Could not update Windows startup: " + err.Error()
+		} else if next {
+			a.notice = "InstaBox Control Center will run when you sign in to Windows."
+		} else {
+			a.notice = "Automatic Windows startup disabled."
+		}
+	})
+	minLabel := "Start minimized: OFF"
+	if a.startMinimizedAtLogin {
+		minLabel = "Start minimized: ON"
+	}
+	a.button(x+258, y+38, 220, 38, minLabel, a.startMinimizedAtLogin, func() {
+		if !a.startAtLogin {
+			a.notice = "Enable Run at Windows startup first."
+			return
+		}
+		next := !a.startMinimizedAtLogin
+		if err := a.applyStartupSetting(true, next); err != nil {
+			a.notice = "Could not update startup behavior: " + err.Error()
+		} else if next {
+			a.notice = "The app will start minimized in the system tray when you sign in."
+		} else {
+			a.notice = "The app will open normally when you sign in to Windows."
+		}
+	})
+	a.text(x, y+83, w, 34, 12, false, p.muted, "Uses the current Windows user's Startup registry entry; no administrator permission is required. Startup never enables live VPS writes automatically. Keep the EXE at the same path or toggle startup off/on after moving it.")
+	y += 130
 	a.text(x, y, w, 32, 18, true, p.fg, "Security and runtime")
 	a.text(x, y+34, w, 60, 12, false, p.muted, "API keys are stored in Windows Credential Manager and are not written to the SQLite database. Live lifecycle writes require explicit session-level enablement and per-operation confirmation. Runtime uses observation-bounded intervals and excludes unresolved monitoring gaps; no authoritative provider run-start timestamp is assumed.")
 	a.text(x, y+108, w, 45, 12, false, p.amber, "Unsigned development preview. Optional Windows service and authenticated Named Pipe IPC are not yet implemented.")
