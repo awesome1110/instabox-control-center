@@ -1,14 +1,13 @@
-InstaBox Control Center v1.0.2
-Target: Windows x64
-Language: Go 1.23.2
-GUI: Native Win32/GDI
+InstaBox Control Center v2.1.5
+Target: Windows x64 (AMD64)
+Language: Go 1.23+
+GUI: Native Win32/GDI with isolated loopback browser viewer for remote desktop
 CGO: disabled
-Build: GOOS=windows GOARCH=amd64 CGO_ENABLED=0
-Executable: InstaBoxControlCenter_v1.0.2.exe
-Executable size: 7431680 bytes
-SHA-256: e888d006122f96a6bd4caa8bc01a64bcaa06d67c93a32aa6d925660d77e07921
-Release type: visual-alignment maintenance patch
-Changes: explicit icon slots, centered icon/text layout, DPI-aware icon sizing; live writes remain enabled at startup and after restore
-Validation: go test ./..., go vet -unsafeptr=false ./..., Windows x64 GUI build, Windows x64 core test-binary cross-compilation, PE and SHA-256 verification passed
-Race validation: non-cryptographic packages and portable passphrase-validation test passed; full race suite not completed because PBKDF2-intensive encrypted-backup tests exceeded the execution window
-External acceptance: Windows GUI visual QA, live provider/SSH, restore and 72-hour soak still required
+Executable: InstaBoxControlCenter_v2.1.5.exe
+Executable size: 10215424 bytes
+SHA-256: 34f1172c5a401c862609d7af8c64875ef833d24c65f6490228e542e21287eaa6
+Release type: Always-On Dry Run
+Changes: selects the requested mode on the connected Xvnc RandR output on display :1 using xrandr --output OUTPUT --mode WIDTHxHEIGHT --pos 0x0; verifies the active output mode rather than the root framebuffer; displays reported/verified resolution and warnings in the local viewer header; preserves display status across stream renewal; does not restart the VPS or desktop session.
+Preserved: multi-workspace isolation; live lifecycle authorization on interactive startup; confirmation-gated manual pause/resume; provider-authoritative runtime/cooldown; no blind lifecycle POST replay; encrypted full migration backup; automatic database backup policy; automation schedules/history; foreground-only metrics polling; Fleet Intelligence; diagnostics v2; signed update manager; 24-hour SSH certificate request and automatic pre-expiry renewal; remote desktop link renewal; window/full-screen switching; themes; startup settings.
+Validation: go test ./...; go vet -unsafeptr=false ./...; targeted go test -race ./internal/core ./internal/desktopviewer; Windows x64 GUI build; Windows x64 test-binary cross-compilation (core, desktopviewer, appmanage, portable, update); Windows x64 vet; PE32+/AMD64 verification; SHA-256 sidecar verification; ZIP integrity; fake-Xvnc shell simulation verified that selecting the active output mode changes the reported VNC geometry; Node viewer-script syntax check.
+External acceptance: live InstaBox machine exec/Xvnc resize, viewer geometry update, Windows visual/DPI/browser testing, encrypted migration restore and 72-hour stability soak remain required.

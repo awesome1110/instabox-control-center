@@ -1,29 +1,19 @@
-InstaBox Control Center v1.0.2 validation
-Date: 2026-12-13
-Go toolchain: go1.23.2 linux/amd64
+InstaBox Control Center v2.1.1 validation
 
 PASS: go test ./...
 PASS: go vet -unsafeptr=false ./...
+PASS: go test -race ./internal/core ./internal/desktopviewer
 PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -H=windowsgui' ./cmd/native
-PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/core
-PASS: PE format verification: PE32+ Windows GUI, AMD64
-PASS: SHA-256 sidecar verification
-PASS: go test -race ./internal/core ./internal/diagnostics ./internal/sshconfig ./internal/sshdiag ./internal/startup ./internal/update
-PASS: go test -race ./internal/portable -run '^TestEncryptedBackupRejectsShortPassphrase$'
+PASS: Windows x64 test-binary cross-compilation for core, desktopviewer, appmanage, portable and update
+PASS: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -unsafeptr=false ./...
+PASS: node --check for embedded remote viewer script
+PASS: PE32+ signature, AMD64 machine type 0x8664 and PE32+ optional header 0x020b verified
+PASS: SHA-256 sidecar matches executable
+PASS: source+EXE ZIP integrity
 
-NOT COMPLETED: go test -race ./...
-Reason: the PBKDF2-intensive encrypted-backup tests in internal/portable exceeded the available execution window. The full race suite is not claimed as passed.
+NOT CLAIMED: Full repository race suite timed out after several packages; targeted core/desktopviewer race tests passed.
 
-Executable: InstaBoxControlCenter_v1.0.2.exe
-Executable size: 7431680 bytes
-Executable SHA-256: e888d006122f96a6bd4caa8bc01a64bcaa06d67c93a32aa6d925660d77e07921
+EXTERNAL: Windows 11 visual/browser/DPI QA; live InstaBox desktop stream creation, renewal and revocation; real SSH certificate renewal near expiry; encrypted migration restore; 72-hour stability soak.
 
-Not verified in this build environment:
-- Actual Windows 11 GUI rendering and click/keyboard interaction.
-- Dark/light/high-contrast appearance at physical DPI scales.
-- Live InstaBox API operations and account isolation.
-- Actual SSH certificate issuance and login.
-- Real Windows startup registry and tray behavior.
-- 72-hour Windows soak test.
-
-A successful cross-build does not replace target-Windows and live-provider acceptance testing.
+Executable size: 8491520 bytes
+SHA-256: f451ec94baf7477ebd05d61a287e6e29052809c4aa5b876c1d22e2918aed816d

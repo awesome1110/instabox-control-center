@@ -2,6 +2,7 @@ package sshdiag
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"instabox.local/controlcenter/internal/sshconfig"
 )
 
 type Check struct {
@@ -25,6 +28,14 @@ type Report struct {
 	Port        int       `json:"port,omitempty"`
 	Checks      []Check   `json:"checks"`
 	GeneratedAt time.Time `json:"generatedAt"`
+}
+
+type ConnectionResult struct {
+	Alias     string        `json:"alias"`
+	Success   bool          `json:"success"`
+	Message   string        `json:"message"`
+	Duration  time.Duration `json:"duration"`
+	CheckedAt time.Time     `json:"checkedAt"`
 }
 
 func FindOpenSSH(tool string) (string, error) {
@@ -204,6 +215,74 @@ func Run(ctx context.Context, alias, configPath string) Report {
 		}
 	}
 	return r
+}
+
+// TestConnection makes one non-interactive SSH handshake using the selected alias.
+// It respects the user's host-key policy, disables password prompts, allocates no PTY,
+// sends no remote command and closes stdin immediately after authentication. No VPS
+// lifecycle or configuration API is called by this check.
+func TestConnection(ctx context.Context, alias, configPath string) ConnectionResult {
+	started := time.Now()
+	result := ConnectionResult{Alias: strings.TrimSpace(alias), CheckedAt: started.UTC()}
+	finish := func(success bool, message string) ConnectionResult {
+		result.Success = success
+		result.Message = sanitizeConnectionOutput(message)
+		result.Duration = time.Since(started)
+		return result
+	}
+	if result.Alias == "" {
+		return finish(false, "No SSH alias is configured.")
+	}
+	if err := sshconfig.ValidateAlias(result.Alias); err != nil {
+		return finish(false, err.Error())
+	}
+	if configPath == "" {
+		return finish(false, "Could not determine the OpenSSH config path.")
+	}
+	if _, err := os.Stat(configPath); err != nil {
+		return finish(false, "SSH config is missing or unreadable: "+err.Error())
+	}
+	sshPath, err := FindOpenSSH("ssh")
+	if err != nil {
+		return finish(false, err.Error())
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, sshPath,
+		"-F", configPath,
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=8",
+		"-o", "ConnectionAttempts=1",
+		"-o", "ControlMaster=no",
+		"-o", "ControlPath=none",
+		"-T", result.Alias,
+	)
+	// A closed stdin lets the remote non-interactive shell exit immediately once
+	// authentication succeeds. No command is sent to the remote host.
+	cmd.Stdin = strings.NewReader("")
+	output, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		detail := strings.TrimSpace(string(output))
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			detail = "SSH handshake timed out. Check gateway reachability and connection latency."
+		} else if detail == "" {
+			detail = runErr.Error()
+		}
+		return finish(false, "SSH handshake failed: "+detail)
+	}
+	return finish(true, "SSH authentication and handshake succeeded. The non-interactive session was closed immediately.")
+}
+
+func sanitizeConnectionOutput(value string) string {
+	value = strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(value, "\r", " "), "\n", " ")), " ")
+	runes := []rune(value)
+	if len(runes) > 360 {
+		value = string(runes[:357]) + "..."
+	}
+	return value
 }
 
 func parseCertificateExpiry(output string) (time.Time, bool) {

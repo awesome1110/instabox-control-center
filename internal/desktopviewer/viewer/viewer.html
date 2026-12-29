@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>InstaBox Remote Desktop</title>
+<style>
+/*{{CSS}}*/
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="brand">InstaBox Remote Desktop</span>
+  <span id="status" class="status" role="status" aria-live="polite">Connecting…</span>
+  <button id="files" type="button" aria-expanded="false" aria-controls="filepanel">Files</button>
+  <button id="mode" type="button" aria-label="Switch display mode">Enter full screen</button>
+  <button id="reconnect" type="button">Reconnect</button>
+</header>
+<section id="filepanel" hidden aria-label="File transfer">
+  <h2>File transfer</h2>
+  <div id="drop" tabindex="0">Drop files here to send them to the VPS<br><small>or click to choose files</small></div>
+  <input id="pick" type="file" multiple hidden>
+  <label>Save uploads in (on the VPS)<input id="remoteDir" value="~/Uploads" spellcheck="false"></label>
+  <label>Download a file from the VPS<input id="remoteFile" placeholder="/home/user/report.pdf" spellcheck="false"></label>
+  <button id="download" type="button">Download</button>
+  <ul id="log" aria-live="polite"></ul>
+</section>
+<iframe id="frame" allow="fullscreen; clipboard-read; clipboard-write" allowfullscreen referrerpolicy="no-referrer" title="Remote VPS desktop"></iframe>
+<script>
+/*{{JS}}*/
+</script>
+</body>
+</html>

@@ -2,16 +2,21 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"instabox.local/controlcenter/internal/sshconfig"
 )
 
 func TestRuntimeGap(t *testing.T) {
@@ -478,6 +483,7 @@ func TestScheduledLivePauseUsesVerifiedOperationQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	e.noAutoAlias = true
 	e.SetLiveWritesEnabled(true)
 	e.api.base = srv.URL + "/v1"
 	if err = e.Connect("Schedule test", "fake"); err != nil {
@@ -501,7 +507,7 @@ func TestScheduledLivePauseUsesVerifiedOperationQueue(t *testing.T) {
 	}
 	e.mu.Unlock()
 	at := time.Now().Add(time.Second)
-	if err = e.Schedule(live.ID, "Pause", at); err != nil {
+	if err = e.ScheduleNamed(live.ID, "Pause", at, "Regression test pause"); err != nil {
 		t.Fatal(err)
 	}
 	e.Tick(at.Add(2 * time.Second))
@@ -520,6 +526,19 @@ func TestScheduledLivePauseUsesVerifiedOperationQueue(t *testing.T) {
 	m, _ := Find(s, live.ID)
 	if m.State != "PAUSED" {
 		t.Fatalf("scheduled pause not verified: %s", m.State)
+	}
+	if s.Operations[0].TaskID == "" || len(s.Tasks) != 1 || s.Tasks[0].LastResult != "SUCCEEDED" || s.Tasks[0].Runs != 1 {
+		t.Fatalf("scheduled operation outcome was not correlated to its task: operation=%+v task=%+v", s.Operations[0], s.Tasks)
+	}
+	correlated := false
+	for _, event := range s.Events {
+		if event.TaskID == s.Tasks[0].ID && strings.Contains(event.Result, "SUCCEEDED") {
+			correlated = true
+			break
+		}
+	}
+	if !correlated {
+		t.Fatal("automation history is missing the correlated successful operation event")
 	}
 }
 
@@ -683,15 +702,19 @@ func TestCreateSSHConnectionUsesAccountAPIKeyAndIdempotency(t *testing.T) {
 		if r.Header.Get("Idempotency-Key") != "connection-idem" {
 			t.Errorf("missing idempotency key")
 		}
-		var body map[string]string
+		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
 		if body["publicKey"] != "ssh-ed25519 AAAATEST account" {
 			t.Errorf("wrong public key body: %#v", body)
 		}
+		if body["ttlSeconds"] != float64(SSHCertificateTTLSeconds) {
+			t.Errorf("SSH certificate TTL must request 24 hours (%d seconds), got %#v", SSHCertificateTTLSeconds, body["ttlSeconds"])
+		}
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":"cn_1","machineId":"m_test","transport":"ssh","host":"api.instabox.sh","port":2222,"username":"m_test","certificate":"ssh-ed25519-cert-v01@openssh.com AAAACERT","expiresAt":"2026-12-13T10:00:00Z","hostTrust":{"type":"ca","publicKey":"ssh-ed25519 AAAACA","principals":["api.instabox.sh"]}}`))
+		response := fmt.Sprintf(`{"id":"cn_1","machineId":"m_test","transport":"ssh","host":"api.instabox.sh","port":2222,"username":"m_test","certificate":"ssh-ed25519-cert-v01@openssh.com AAAACERT","expiresAt":%q,"hostTrust":{"type":"ca","publicKey":"ssh-ed25519 AAAACA","principals":["api.instabox.sh"]}}`, time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339))
+		_, _ = w.Write([]byte(response))
 	}))
 	defer srv.Close()
 	api := NewAPI()
@@ -805,6 +828,40 @@ func TestMetricsUsesSelectedWorkspaceKeyAndSince(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "cpuPercent") {
 		t.Fatalf("unexpected metrics payload: %s", raw)
+	}
+}
+
+func TestMetricsContextCancelsInFlightProviderRead(t *testing.T) {
+	entered := make(chan struct{})
+	requestDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(requestDone)
+	}))
+	defer srv.Close()
+	api := NewAPI()
+	api.base = srv.URL + "/v1"
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := api.MetricsContext(ctx, "workspace-key", "m_1", time.Now().Add(-time.Hour))
+		result <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case <-requestDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider request was not cancelled")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("metrics call did not return after cancellation")
 	}
 }
 
@@ -1535,5 +1592,588 @@ func TestMachineCooldownDoesNotThrottleEntireWorkspace(t *testing.T) {
 	}
 	if !a.RateLimitUntil("workspace-key").IsZero() {
 		t.Fatal("machine-specific cooldown incorrectly throttled the whole workspace")
+	}
+}
+
+func TestTickAutomaticallyRenewsSSHCertificateBeforeExpiryAndPreservesAlias(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	privatePath := filepath.Join(sshDir, "instabox-account.key")
+	if err := os.WriteFile(privatePath, []byte("PRIVATE KEY PLACEHOLDER"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privatePath+".pub", []byte("ssh-ed25519 AAAATEST account\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	certPath := privatePath + "-cert.pub"
+	if err := os.WriteFile(certPath, []byte("old certificate\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	knownHosts := filepath.Join(sshDir, "known_hosts")
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/machines/m_test/connections" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-API-Key") != "workspace-key" {
+			t.Fatal("wrong account API key")
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ttlSeconds"] != float64(SSHCertificateTTLSeconds) {
+			t.Fatalf("unexpected SSH TTL: %#v", body["ttlSeconds"])
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"id":"cn_auto","machineId":"m_test","transport":"ssh","host":"api.instabox.sh","port":2222,"username":"m_test","certificate":"ssh-ed25519-cert-v01@openssh.com AAAANEWCERT","expiresAt":%q,"hostTrust":{"type":"ca","publicKey":"ssh-ed25519 AAAACA","principals":["api.instabox.sh"]}}`, time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339))
+	}))
+	defer srv.Close()
+	api := NewAPI()
+	api.base = srv.URL + "/v1"
+	now := time.Now().UTC()
+	store := &memStore{s: State{Poll: 15, Accounts: []Account{{ID: "account", Name: "Production", Enabled: true, Next: now.Add(24 * time.Hour)}}, Machines: []Machine{{ID: "account/m_test", ProviderID: "m_test", Account: "account", Name: "production-vps", State: "RUNNING", Seen: now, SSHAlias: "myvps1", SSHPrivateKeyPath: privatePath, SSHCertificatePath: certPath, SSHKnownHostsPath: knownHosts, SSHCertificateExpiresAt: now.Add(time.Hour)}}}}
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.keys["account"] = "workspace-key"
+	if i := machineIndex(&e.st, "account/m_test"); i >= 0 {
+		e.st.Machines[i].Uncertain = false
+		e.st.Machines[i].Seen = now
+	}
+	e.mu.Unlock()
+	e.Tick(now)
+	defer e.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		state, _ := e.Snapshot()
+		m, _ := Find(state, "account/m_test")
+		if m.SSHCertificateExpiresAt.After(time.Now().Add(23 * time.Hour)) {
+			if m.SSHAlias != "myvps1" {
+				t.Fatalf("SSH alias changed during renewal: %q", m.SSHAlias)
+			}
+			if requests.Load() != 1 {
+				t.Fatalf("certificate requests=%d, want 1", requests.Load())
+			}
+			cfg, err := os.ReadFile(filepath.Join(sshDir, "config"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(cfg), "Host myvps1") || !strings.Contains(string(cfg), "CertificateFile") {
+				t.Fatalf("managed SSH alias was not refreshed: %s", cfg)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("SSH certificate did not renew automatically; requests=%d", requests.Load())
+}
+
+func TestRemoteDesktopUsesProviderAPIAndNeverChangesLifecycle(t *testing.T) {
+	var startCalls, execCalls, streamCalls, revokeCalls, lifecycleCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "workspace-key" {
+			t.Fatal("wrong workspace API key")
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_test/desktop":
+			startCalls.Add(1)
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["action"] != "start" || body["width"] != float64(1600) || body["height"] != float64(900) {
+				t.Fatalf("unexpected dimensions: %#v", body)
+			}
+			// The idempotent start endpoint reports the pre-existing default
+			// geometry; the following exec request must resize the live Xvnc.
+			_, _ = w.Write([]byte(`{"installed":true,"running":true,"width":1280,"height":800}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_test/exec":
+			execCalls.Add(1)
+			var body struct {
+				Cmd            string `json:"cmd"`
+				TimeoutSeconds int    `json:"timeoutSeconds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(body.Cmd, `xrandr --output "$output" --mode "$requested" --pos 0x0`) || !strings.Contains(body.Cmd, "DISPLAY=:1") || body.TimeoutSeconds != 20 {
+				t.Fatalf("unexpected live display resize command: %+v", body)
+			}
+			_, _ = w.Write([]byte(`{"stdout":"Screen 0: minimum 32 x 32, current 1600 x 900, maximum 32768 x 32768\nVNC-0 connected 1600x900+0+0 (normal left inverted right x axis y axis)\n__INSTA_XRANDR_OUTPUT__=VNC-0\n__INSTA_XRANDR_CURRENT__=1600x900\n","stderr":"","exitCode":0,"timedOut":false,"truncated":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_test/desktop/stream":
+			streamCalls.Add(1)
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["viewOnly"] != false || body["ttlSeconds"] != float64(DesktopStreamTTLSeconds) {
+				t.Fatalf("unexpected stream body: %#v", body)
+			}
+			_, _ = fmt.Fprintf(w, `{"url":"https://instabox.sh/desktop/test","expiresAt":%q}`, time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/machines/m_test/desktop/stream":
+			revokeCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case strings.Contains(r.URL.Path, "/start") || strings.Contains(r.URL.Path, "/resume") || strings.Contains(r.URL.Path, "/suspend") || strings.Contains(r.URL.Path, "/pause"):
+			lifecycleCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	api := NewAPI()
+	api.base = srv.URL + "/v1"
+	now := time.Now().UTC()
+	store := &memStore{s: State{Poll: 15, Accounts: []Account{{ID: "account", Name: "Production", Enabled: true, Next: now.Add(time.Hour)}}, Machines: []Machine{{ID: "account/m_test", ProviderID: "m_test", Account: "account", Name: "production-vps", State: "RUNNING", Seen: now}}}}
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["account"] = "workspace-key"
+	if i := machineIndex(&e.st, "account/m_test"); i >= 0 {
+		e.st.Machines[i].Uncertain = false
+		e.st.Machines[i].Seen = now
+	}
+	e.mu.Unlock()
+
+	session, err := e.StartRemoteDesktop("account/m_test", 1600, 900)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Stream.URL == "" || !session.Status.Reported || session.Status.Width != 1600 || session.Status.Height != 900 {
+		t.Fatalf("unexpected desktop session: %+v", session)
+	}
+	if _, err := e.RefreshRemoteDesktopStream("account/m_test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RevokeRemoteDesktopStreams("account/m_test"); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := e.Snapshot()
+	m, _ := Find(state, "account/m_test")
+	if m.State != "RUNNING" {
+		t.Fatalf("desktop access changed VPS state to %s", m.State)
+	}
+	if startCalls.Load() != 1 || execCalls.Load() != 1 || streamCalls.Load() != 2 || revokeCalls.Load() != 1 || lifecycleCalls.Load() != 0 {
+		t.Fatalf("unexpected API calls start=%d exec=%d stream=%d revoke=%d lifecycle=%d", startCalls.Load(), execCalls.Load(), streamCalls.Load(), revokeCalls.Load(), lifecycleCalls.Load())
+	}
+}
+
+func TestRemoteDesktopDoesNotWakePausedVPS(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))
+	defer srv.Close()
+	api := NewAPI()
+	api.base = srv.URL + "/v1"
+	now := time.Now().UTC()
+	store := &memStore{s: State{Poll: 15, Accounts: []Account{{ID: "account", Name: "Production", Enabled: true, Next: now.Add(time.Hour)}}, Machines: []Machine{{ID: "account/m_test", ProviderID: "m_test", Account: "account", Name: "production-vps", State: "PAUSED", Seen: now}}}}
+	e, err := NewWithAPI(store, api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["account"] = "workspace-key"
+	if i := machineIndex(&e.st, "account/m_test"); i >= 0 {
+		e.st.Machines[i].Uncertain = false
+		e.st.Machines[i].Seen = now
+	}
+	e.mu.Unlock()
+	if _, err := e.StartRemoteDesktop("account/m_test", 1280, 800); err == nil {
+		t.Fatal("paused VPS was allowed to start remote desktop")
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("paused VPS triggered %d provider calls", requests.Load())
+	}
+}
+
+func TestDesktopDimensionsPersistOnMachineAndValidateProviderBounds(t *testing.T) {
+	store := &memStore{s: State{Poll: 15, Accounts: []Account{{ID: "account", Name: "Production", Enabled: true}}, Machines: []Machine{{ID: "account/m_test", ProviderID: "m_test", Account: "account", Name: "production-vps", State: "RUNNING"}}}}
+	e, err := NewWithAPI(store, NewAPI())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err := e.SetDesktopDimensions("account/m_test", 1920, 1080); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetDesktopDimensions("account/m_test", 799, 1080); err == nil {
+		t.Fatal("invalid width accepted")
+	}
+	state, _ := e.Snapshot()
+	m, _ := Find(state, "account/m_test")
+	if m.DesktopWidth != 1920 || m.DesktopHeight != 1080 {
+		t.Fatalf("desktop dimensions not persisted: %dx%d", m.DesktopWidth, m.DesktopHeight)
+	}
+	if store.s.Machines[0].DesktopWidth != 1920 || store.s.Machines[0].DesktopHeight != 1080 {
+		t.Fatal("dimensions not saved to backing store")
+	}
+}
+
+func TestSyncPrunesMachinesThatAreGoneOrOrphaned(t *testing.T) {
+	now := time.Now().UTC()
+	s := State{
+		Accounts: []Account{{ID: "a1", Name: "one", Enabled: true}},
+		Machines: []Machine{
+			{ID: "a1/m1", ProviderID: "m1", Account: "a1", Name: "alive"},
+			{ID: "a1/m2", ProviderID: "m2", Account: "a1", Name: "deleted"},
+			{ID: "a1/m3", ProviderID: "m3", Account: "a1", Name: "busy"},
+			{ID: "gone/m9", ProviderID: "m9", Account: "gone", Name: "orphan"},
+			{ID: "demo-1", Account: "a1", Name: "demo", Demo: true},
+		},
+		Tasks:      []Task{{ID: "t1", Machine: "a1/m2"}, {ID: "t2", Machine: "a1/m1"}},
+		Operations: []Operation{{ID: "op", MachineID: "a1/m3", AccountID: "a1", State: "RECONCILIATION_REQUIRED"}},
+	}
+	applyInventory(&s, "a1", []RemoteMachine{{ID: "m1", Name: "alive", State: "running"}}, now)
+	names := map[string]bool{}
+	for _, m := range s.Machines {
+		names[m.Name] = true
+	}
+	if !names["alive"] || !names["demo"] || !names["busy"] {
+		t.Fatalf("alive, demo and busy machines must be kept: %v", names)
+	}
+	if names["deleted"] || names["orphan"] {
+		t.Fatalf("deleted and orphaned machines must be removed: %v", names)
+	}
+	if m, _ := Find(s, "a1/m3"); !m.Uncertain {
+		t.Fatalf("machine with an unfinished operation should be kept as uncertain: %+v", m)
+	}
+	if len(s.Tasks) != 1 || s.Tasks[0].ID != "t2" {
+		t.Fatalf("schedules for removed machines must be removed: %+v", s.Tasks)
+	}
+}
+
+func TestClearEventsEmptiesActivityLog(t *testing.T) {
+	e, err := New(&memStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	addEvent(&e.st, "box", "Inventory sync", "SUCCESS", time.Now().UTC())
+	e.mu.Unlock()
+	if err := e.ClearEvents(); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := e.Snapshot(); len(s.Events) != 0 {
+		t.Fatalf("events not cleared: %d", len(s.Events))
+	}
+}
+
+func TestParseLocation(t *testing.T) {
+	got, err := parseLocation(`{"success":true,"city":"Ashburn","region":"Virginia","country_code":"US"}`)
+	if err != nil || got != "Ashburn, US" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if got, _ = parseLocation(`{"success":true,"city":"","region":"Bavaria","country_code":"DE"}`); got != "Bavaria, DE" {
+		t.Fatalf("region fallback: %q", got)
+	}
+	if _, err = parseLocation(`{"success":false,"message":"rate limited"}`); err == nil {
+		t.Fatal("failure must be an error")
+	}
+	if _, err = parseLocation(`<html>`); err == nil {
+		t.Fatal("garbage must be an error")
+	}
+}
+
+func TestPrepareSSHAliasOfflineNeedsNoProviderRequest(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected provider request %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	e, err := New(&memStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.noAutoAlias = true
+	e.api.base = srv.URL + "/v1"
+	sshDir := filepath.Join(home, ".ssh")
+	if err = os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	known := filepath.Join(sshDir, "known_hosts")
+	if err = sshconfig.UpsertHostCA(known, "donor", []string{"ssh.instabox.sh"}, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDNJ3test"); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.st.Accounts = append(e.st.Accounts, Account{ID: "acct-x", Name: "x", Enabled: true})
+	e.st.Machines = append(e.st.Machines,
+		Machine{ID: "acct-x/m_donor", ProviderID: "m_donor", Account: "acct-x", Name: "donor", State: "RUNNING", SSHAlias: "donor", SSHHost: "ssh.instabox.sh", SSHPort: 2222, SSHKnownHostsPath: known},
+		Machine{ID: "acct-x/m_new", ProviderID: "m_new", Account: "acct-x", Name: "paused-box", State: "PAUSED"})
+	e.mu.Unlock()
+	if err = e.PrepareSSHAliasOffline("acct-x/m_new", "paused-box"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(sshDir, "config"))
+	for _, want := range []string{"Host paused-box", "HostName ssh.instabox.sh", "Port 2222", "User m_new"} {
+		if !strings.Contains(string(cfg), want) {
+			t.Fatalf("config missing %q:\n%s", want, cfg)
+		}
+	}
+	kh, _ := os.ReadFile(known)
+	if !strings.Contains(string(kh), "HOST CA paused-box") {
+		t.Fatal("host trust not written for the new alias")
+	}
+	s, _ := e.Snapshot()
+	m, _ := Find(s, "acct-x/m_new")
+	if m.SSHAlias != "paused-box" || m.SSHUsername != "m_new" || m.SSHPrivateKeyPath == "" || !m.SSHCertificateExpiresAt.IsZero() {
+		t.Fatalf("machine state %+v", m)
+	}
+}
+
+func init() {
+	lookupLocation = func(string) (string, error) { return "", errors.New("location lookup is disabled in tests") }
+}
+
+// The whole story: add a workspace, its running machine gets an alias and a
+// certificate with no clicks, and when that certificate expires it is renewed
+// and the alias updated automatically.
+func TestAddedAccountGetsAliasAndExpiredCertRenewsAutomatically(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	var issued atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_, _ = w.Write([]byte(`{"orgId":"org_flow"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines":
+			_, _ = w.Write([]byte(`{"machines":[{"id":"m_flow","name":"flow-box","state":"running"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines/m_flow":
+			_, _ = w.Write([]byte(`{"id":"m_flow","name":"flow-box","state":"running"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_flow/connections":
+			n := issued.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"id":"cn_%d","machineId":"m_flow","transport":"ssh","host":"ssh.instabox.sh","port":2222,"username":"m_flow","certificate":"ssh-ed25519-cert-v01@openssh.com CERT%d","expiresAt":%q,"hostTrust":{"type":"ca","publicKey":"ssh-ed25519 AAAACA","principals":["ssh.instabox.sh"]}}`, n, n, time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339))
+		default:
+			t.Logf("unhandled %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	e, err := New(&memStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.api.base = srv.URL + "/v1"
+	if err = e.Connect("Flow workspace", "flow-key"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(what string, ok func(Machine) bool) Machine {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			e.Tick(time.Now())
+			s, _ := e.Snapshot()
+			for _, m := range s.Machines {
+				if !m.Demo && ok(m) {
+					return m
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s (certificate requests=%d)", what, issued.Load())
+		return Machine{}
+	}
+	m := waitFor("alias and certificate", func(m Machine) bool {
+		return m.SSHAlias == "flow-box" && m.SSHCertificateExpiresAt.After(time.Now().Add(23*time.Hour))
+	})
+	cfg, _ := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+	if !strings.Contains(string(cfg), "Host flow-box") {
+		t.Fatalf("alias missing from SSH config:\n%s", cfg)
+	}
+	if b, _ := os.ReadFile(m.SSHCertificatePath); !strings.Contains(string(b), "CERT1") {
+		t.Fatalf("first certificate not written: %q", b)
+	}
+
+	// The certificate expires.
+	e.mu.Lock()
+	if i := machineIndex(&e.st, m.ID); i >= 0 {
+		e.st.Machines[i].SSHCertificateExpiresAt = time.Now().UTC().Add(-time.Minute)
+	}
+	e.mu.Unlock()
+	m = waitFor("automatic renewal", func(m Machine) bool {
+		return m.SSHAlias == "flow-box" && m.SSHCertificateExpiresAt.After(time.Now().Add(23*time.Hour))
+	})
+	if b, _ := os.ReadFile(m.SSHCertificatePath); !strings.Contains(string(b), "CERT2") {
+		t.Fatalf("renewed certificate not written: %q", b)
+	}
+	if issued.Load() != 2 {
+		t.Fatalf("certificate requests=%d, want exactly 2 (issue + renew)", issued.Load())
+	}
+}
+
+// A paused machine gets its alias without any provider request; the
+// certificate follows by itself as soon as the machine is seen running.
+func TestPausedMachineAliasThenCertificateOnResume(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	known := filepath.Join(sshDir, "known_hosts")
+	if err := sshconfig.UpsertHostCA(known, "donor", []string{"ssh.instabox.sh"}, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDNJ3test"); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/machines/m_new/connections" {
+			requests.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"id":"cn","machineId":"m_new","transport":"ssh","host":"ssh.instabox.sh","port":2222,"username":"m_new","certificate":"ssh-ed25519-cert-v01@openssh.com NEWCERT","expiresAt":%q,"hostTrust":{"type":"ca","publicKey":"ssh-ed25519 AAAACA","principals":["ssh.instabox.sh"]}}`, time.Now().UTC().Add(24*time.Hour).Format(time.RFC3339))
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	now := time.Now().UTC()
+	far := now.Add(24 * time.Hour)
+	store := &memStore{s: State{Poll: 15,
+		Accounts: []Account{{ID: "acct-x", Name: "x", Enabled: true, Next: far}},
+		Machines: []Machine{
+			{ID: "acct-x/m_donor", ProviderID: "m_donor", Account: "acct-x", Name: "donor", State: "RUNNING", Seen: now, SSHAlias: "donor", SSHHost: "ssh.instabox.sh", SSHPort: 2222, SSHKnownHostsPath: known, SSHCertificateExpiresAt: far},
+			{ID: "acct-x/m_new", ProviderID: "m_new", Account: "acct-x", Name: "new-box", State: "PAUSED", Seen: now},
+		}}}
+	e, err := NewWithAPI(store, &API{base: srv.URL + "/v1", client: http.DefaultClient, longClient: http.DefaultClient, rateLimits: map[string]time.Time{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["acct-x"] = "key"
+	for i := range e.st.Machines {
+		e.st.Machines[i].Uncertain = false // startup marks machines uncertain until the key is loaded
+		e.st.Machines[i].Seen = now
+	}
+	e.mu.Unlock()
+	wait := func(what string, ok func(Machine) bool) Machine {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			e.Tick(time.Now())
+			s, _ := e.Snapshot()
+			if m, found := Find(s, "acct-x/m_new"); found && ok(m) {
+				return m
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+		return Machine{}
+	}
+	wait("offline alias", func(m Machine) bool { return m.SSHAlias == "new-box" })
+	if requests.Load() != 0 {
+		t.Fatal("the paused machine's alias must not contact the provider")
+	}
+	// The machine is resumed (by the user) and seen running.
+	e.mu.Lock()
+	if i := machineIndex(&e.st, "acct-x/m_new"); i >= 0 {
+		e.st.Machines[i].State = "RUNNING"
+	}
+	e.mu.Unlock()
+	m := wait("certificate after resume", func(m Machine) bool { return m.SSHCertificateExpiresAt.After(time.Now().Add(23 * time.Hour)) })
+	if b, _ := os.ReadFile(m.SSHCertificatePath); !strings.Contains(string(b), "NEWCERT") {
+		t.Fatalf("certificate file: %q", b)
+	}
+}
+
+func TestAlwaysOnResumesOnlyAfterCooldownAndCapsAttempts(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "a", Name: "Prod", Enabled: true}},
+		Machines: []Machine{
+			{ID: "a/cool", Account: "a", Name: "cooling", State: "PAUSED", AlwaysOn: true, CooldownUntil: now.Add(time.Hour), LastPausedAt: now.Add(-time.Hour)},
+			{ID: "a/fresh", Account: "a", Name: "fresh", State: "PAUSED", AlwaysOn: true, LastPausedAt: now.Add(-time.Minute)},
+			{ID: "a/ok", Account: "a", Name: "ok", State: "PAUSED", AlwaysOn: true, LastPausedAt: now.Add(-time.Hour)},
+			{ID: "a/off", Account: "a", Name: "off", State: "PAUSED", LastPausedAt: now.Add(-time.Hour)},
+			{ID: "a/capped", Account: "a", Name: "capped", State: "PAUSED", AlwaysOn: true, AlwaysOnAttempts: AlwaysOnMaxAttempts, LastPausedAt: now.Add(-time.Hour)},
+		},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.liveWritesEnabled = true
+	e.keys["a"] = "key"
+	for i := range e.st.Machines {
+		e.st.Machines[i].Uncertain = false
+	}
+	due := e.alwaysOnDueLocked(now)
+	again := e.alwaysOnDueLocked(now.Add(30 * time.Second))
+	e.mu.Unlock()
+	if len(due) != 1 || due[0] != "a/ok" {
+		t.Fatalf("only the cooled-down settled machine may be resumed, got %v", due)
+	}
+	if len(again) != 0 {
+		t.Fatalf("attempts must be spaced by AlwaysOnMinGap, got %v", again)
+	}
+	s, _ := e.Snapshot()
+	if m, _ := Find(s, "a/capped"); m.AlwaysOn {
+		t.Fatal("always-on must disable itself after the attempt cap")
+	}
+}
+
+func TestAlwaysOnDryRunNeverSendsAndLogsOncePerPause(t *testing.T) {
+	now := time.Now().UTC()
+	store := &memStore{s: State{
+		Poll:     15,
+		Accounts: []Account{{ID: "a", Name: "Prod", Enabled: true}},
+		Machines: []Machine{{ID: "a/m", Account: "a", Name: "m", State: "PAUSED", AlwaysOn: true, AlwaysOnDryRun: true, LastPausedAt: now.Add(-time.Hour)}},
+	}}
+	e, err := New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.mu.Lock()
+	e.keys["a"] = "key"
+	e.st.Machines[0].Uncertain = false
+	d1 := e.alwaysOnDueLocked(now)
+	d2 := e.alwaysOnDueLocked(now.Add(10 * time.Minute))
+	e.mu.Unlock()
+	if len(d1) != 0 || len(d2) != 0 {
+		t.Fatalf("dry run must never return a machine to resume: %v %v", d1, d2)
+	}
+	s, _ := e.Snapshot()
+	n := 0
+	for _, ev := range s.Events {
+		if strings.Contains(ev.Result, "DRY RUN · PROVIDER COOLDOWN CLEAR") {
+			n++
+		}
+	}
+	m, _ := Find(s, "a/m")
+	if n != 1 || m.AlwaysOnAttempts != 0 {
+		t.Fatalf("expected one dry-run event and no attempts counted, got %d events, %d attempts", n, m.AlwaysOnAttempts)
 	}
 }

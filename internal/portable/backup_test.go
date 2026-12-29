@@ -19,11 +19,11 @@ func fixture() Bundle {
 	return Bundle{
 		Format: Format, Schema: Schema, AppVersion: "0.9.1", CreatedAt: time.Now().UTC(),
 		Snapshot: core.PortableSnapshot{
-			State:       core.State{Poll: 15, Light: true, Accounts: []core.Account{{ID: accountID, Name: "Production"}}},
+			State:       core.State{Poll: 15, Light: true, Intelligence: core.DefaultIntelligenceSettings(), Accounts: []core.Account{{ID: accountID, Name: "Production"}}},
 			Credentials: map[string]string{accountID: key},
 			SSHKeys:     map[string]core.SSHKeyMaterial{accountID: {Private: []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----"), Public: []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey")}},
 		},
-		UI: UISettings{Scale: 1.25, NotificationsEnabled: true, StartupEnabled: true, StartMinimized: true},
+		UI: UISettings{Scale: 1.25, NotificationsEnabled: true, StartupEnabled: true, StartMinimized: true, AutomaticDatabaseBackups: true, DatabaseBackupIntervalHours: 12, DatabaseBackupRetention: 14},
 	}
 }
 
@@ -39,7 +39,7 @@ func TestEncryptedBackupRoundTrip(t *testing.T) {
 	}
 	hash := sha256.Sum256([]byte("secret-api-key"))
 	accountID := "acct-" + hex.EncodeToString(hash[:12])
-	if got.Format != Format || got.Schema != Schema || got.Snapshot.Credentials[accountID] != "secret-api-key" || !bytes.Contains(got.Snapshot.SSHKeys[accountID].Private, []byte("BEGIN OPENSSH PRIVATE KEY")) || got.UI.Scale != 1.25 || !got.UI.StartupEnabled || !got.UI.StartMinimized {
+	if got.Format != Format || got.Schema != Schema || got.Snapshot.Credentials[accountID] != "secret-api-key" || !bytes.Contains(got.Snapshot.SSHKeys[accountID].Private, []byte("BEGIN OPENSSH PRIVATE KEY")) || got.UI.Scale != 1.25 || !got.UI.StartupEnabled || !got.UI.StartMinimized || !got.UI.AutomaticDatabaseBackups || got.UI.DatabaseBackupIntervalHours != 12 || got.UI.DatabaseBackupRetention != 14 {
 		t.Fatalf("round-trip lost backup data: %+v", got)
 	}
 	info, err := os.Stat(path)
@@ -172,6 +172,7 @@ func TestEncryptedBackupPreservesOrganizationAutomationAndUpdateSettings(t *test
 	bundle.Snapshot.State.Machines = []core.Machine{{ID: accountID + "/m1", ProviderID: "m1", Account: accountID, Name: "api-prod", State: "RUNNING", GroupID: group.ID, Tags: []string{"critical", "api"}, Favorite: true}}
 	bundle.Snapshot.State.SavedViews = []core.SavedView{{ID: "view-critical", Name: "Critical", AccountID: accountID, GroupID: group.ID, Tag: "critical", FavoritesOnly: true, StateFilter: "RUNNING"}}
 	bundle.Snapshot.State.AutomationPaused = true
+	bundle.Snapshot.State.Intelligence = core.IntelligenceSettings{ResourceAlertsEnabled: false, CPUWarningPct: 80, MemoryWarningPct: 88}
 	bundle.Snapshot.State.Notifications = core.DefaultNotificationRules()
 	bundle.Snapshot.State.Notifications.QuietHoursEnabled = true
 	bundle.Snapshot.State.UpdateManifestURL = "https://updates.example.test/stable.json"
@@ -184,7 +185,33 @@ func TestEncryptedBackupPreservesOrganizationAutomationAndUpdateSettings(t *test
 		t.Fatal(err)
 	}
 	s := got.Snapshot.State
-	if len(s.Groups) != 1 || len(s.SavedViews) != 1 || len(s.Machines) != 1 || !s.Machines[0].Favorite || !s.AutomationPaused || !s.Notifications.QuietHoursEnabled || s.UpdateManifestURL != "https://updates.example.test/stable.json" {
+	if len(s.Groups) != 1 || len(s.SavedViews) != 1 || len(s.Machines) != 1 || !s.Machines[0].Favorite || !s.AutomationPaused || !s.Notifications.QuietHoursEnabled || s.UpdateManifestURL != "https://updates.example.test/stable.json" || s.Intelligence.ResourceAlertsEnabled || s.Intelligence.CPUWarningPct != 80 || s.Intelligence.MemoryWarningPct != 88 {
 		t.Fatalf("migration backup lost product settings: %+v", s)
+	}
+}
+
+func TestMigrationBackupRejectsInvalidAutomaticBackupPolicy(t *testing.T) {
+	bundle := fixture()
+	bundle.UI.AutomaticDatabaseBackups = true
+	bundle.UI.DatabaseBackupIntervalHours = 0
+	bundle.UI.DatabaseBackupRetention = 7
+	if err := ValidateBundle(bundle); err == nil {
+		t.Fatal("enabled automatic backup policy without interval was accepted")
+	}
+	bundle.UI.AutomaticDatabaseBackups = false
+	bundle.UI.DatabaseBackupIntervalHours = 24
+	bundle.UI.DatabaseBackupRetention = 31
+	if err := ValidateBundle(bundle); err == nil {
+		t.Fatal("invalid backup retention was accepted")
+	}
+}
+
+func TestMigrationBackupWithoutNewPolicyFieldsRemainsCompatible(t *testing.T) {
+	bundle := fixture()
+	bundle.UI.AutomaticDatabaseBackups = false
+	bundle.UI.DatabaseBackupIntervalHours = 0
+	bundle.UI.DatabaseBackupRetention = 0
+	if err := ValidateBundle(bundle); err != nil {
+		t.Fatalf("legacy v1.8 backup fields should remain compatible: %v", err)
 	}
 }

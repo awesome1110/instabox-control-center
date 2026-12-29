@@ -70,3 +70,6 @@ Run these checks on the target Windows 11 machine before treating this release c
 - [ ] Attach the measurements and logs to the release record.
 
 A release is not production-certified until all applicable checks are completed and recorded. Automated tests and Windows cross-compilation do not replace live acceptance.
+
+
+Current release-specific acceptance is tracked in `RELEASE_ACCEPTANCE_v1.2.0.md`.

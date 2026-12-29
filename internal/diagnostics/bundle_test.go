@@ -45,3 +45,44 @@ func TestBuildDiagnosticsDoesNotContainCredentialsOrRawMachineIDs(t *testing.T) 
 		t.Fatalf("bad counts: %+v", parsed.Counts)
 	}
 }
+
+func TestRedactModernTokensEmailsAndCredentialURLs(t *testing.T) {
+	input := strings.Join([]string{
+		"contact admin@example.com",
+		"github=ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+		"SLACK_TEST_TOKEN_PLACEHOLDER",
+		"jwt=eyJabcdefghijk.abcdefghijk.abcdefghijk",
+		"aws=AKIA1234567890ABCDEF",
+		"url=https://operator:secret@host.example/path?token=secret",
+		"secret=\"quoted value\"",
+	}, " ")
+	out := Redact(input)
+	for _, forbidden := range []string{"admin@example.com", "ghp_abcdefghijklmnopqrstuvwxyz", "xoxb-1234567890", "eyJabcdefghijk", "AKIA1234567890ABCDEF", "operator:secret", "?token=secret", "quoted value"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("sensitive value was not redacted: %q in %q", forbidden, out)
+		}
+	}
+}
+
+func TestBuildFingerprintsWorkspaceMachineAndOperationIdentifiers(t *testing.T) {
+	now := time.Now().UTC()
+	s := core.State{
+		Accounts:   []core.Account{{ID: "workspace-internal-id", Name: "operator@example.com", Health: "Connected"}},
+		Machines:   []core.Machine{{ID: "workspace-internal-id/machine-private-id", Account: "workspace-internal-id", Name: "private-hostname", State: "RUNNING"}},
+		Operations: []core.Operation{{ID: "local-operation-secret-id", AccountID: "workspace-internal-id", MachineID: "workspace-internal-id/machine-private-id", ProviderID: "provider-operation-private-id", State: "SUCCEEDED"}},
+		Events:     []core.Event{{At: now, Machine: "private-hostname", Action: "Resume", Result: "completed for operator@example.com"}},
+	}
+	b, err := Build(s, now, "1.7.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	for _, forbidden := range []string{"operator@example.com", "private-hostname", "workspace-internal-id", "machine-private-id", "local-operation-secret-id", "provider-operation-private-id"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("diagnostic leaked %q: %s", forbidden, text)
+		}
+	}
+	if !strings.Contains(text, "instabox-control-center-diagnostics-v2") {
+		t.Fatalf("unexpected format version: %s", text)
+	}
+}

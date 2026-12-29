@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var aliasPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
@@ -137,7 +138,13 @@ func wildcardHostSection(content, alias string) int {
 // UpsertManaged preserves the user's SSH config and replaces only this app's
 // marked block. Existing unmanaged Host aliases are never overwritten. The
 // specific alias block is inserted before a matching wildcard Host section.
+// fileMu serializes every read-modify-write of the SSH config and known_hosts
+// files; several machines are configured concurrently.
+var fileMu sync.Mutex
+
 func UpsertManaged(path, alias, block string) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	if err := ValidateAlias(alias); err != nil {
 		return err
 	}
@@ -182,6 +189,8 @@ func UpsertManaged(path, alias, block string) error {
 }
 
 func RemoveManaged(path, alias string) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	if err := ValidateAlias(alias); err != nil {
 		return err
 	}
@@ -284,6 +293,8 @@ func hostTrustMarker(alias string) (string, string) {
 // UpsertHostCA adds the provider host CA trust under an alias-specific managed
 // block. It preserves all user-managed known_hosts entries.
 func UpsertHostCA(path, alias string, principals []string, publicKey string) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	if err := ValidateAlias(alias); err != nil {
 		return err
 	}
@@ -330,6 +341,8 @@ func UpsertHostCA(path, alias string, principals []string, publicKey string) err
 }
 
 func RemoveHostCA(path, alias string) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	if err := ValidateAlias(alias); err != nil {
 		return err
 	}
@@ -381,4 +394,31 @@ func removeHostTrustBlock(content, alias string) (string, error) {
 		return "", fmt.Errorf("known_hosts has an incomplete managed host CA block for %q", alias)
 	}
 	return strings.TrimRight(strings.Join(out, "\n"), "\n"), nil
+}
+
+// ReadHostCA returns the principals and public key of the managed host CA
+// entry for alias, so the same gateway trust can be reused without asking the
+// provider again.
+func ReadHostCA(path, alias string) (principals []string, publicKey string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", err
+	}
+	begin, end := hostTrustMarker(alias)
+	text := string(data)
+	i := strings.Index(text, begin)
+	if i < 0 {
+		return nil, "", fmt.Errorf("no host CA entry for %s", alias)
+	}
+	rest := text[i+len(begin):]
+	if j := strings.Index(rest, end); j >= 0 {
+		rest = rest[:j]
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) >= 3 && f[0] == "@cert-authority" {
+			return strings.Split(f[1], ","), strings.Join(f[2:], " "), nil
+		}
+	}
+	return nil, "", fmt.Errorf("host CA entry for %s is unreadable", alias)
 }

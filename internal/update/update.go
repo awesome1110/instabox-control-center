@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"debug/pe"
 	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -26,6 +28,10 @@ var publicPEM []byte
 
 var shaPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 
+// MaxArtifactBytes caps update downloads even when the signed manifest omits
+// an explicit size. The current desktop application is much smaller than this.
+const MaxArtifactBytes int64 = 128 << 20
+
 type Manifest struct {
 	Product     string    `json:"product"`
 	Version     string    `json:"version"`
@@ -34,6 +40,7 @@ type Manifest struct {
 	Arch        string    `json:"arch"`
 	URL         string    `json:"url"`
 	SHA256      string    `json:"sha256"`
+	SizeBytes   int64     `json:"sizeBytes,omitempty"`
 	Notes       string    `json:"notes,omitempty"`
 	PublishedAt time.Time `json:"publishedAt"`
 }
@@ -109,6 +116,9 @@ func ValidateManifest(m Manifest) error {
 	}
 	if !shaPattern.MatchString(m.SHA256) {
 		return fmt.Errorf("manifest SHA-256 is invalid")
+	}
+	if m.SizeBytes < 0 || m.SizeBytes > MaxArtifactBytes {
+		return fmt.Errorf("manifest artifact size is outside the permitted limit")
 	}
 	u, err := url.Parse(m.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
@@ -188,6 +198,176 @@ func VerifyArtifact(path, expectedSHA256 string) error {
 	actual := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actual, expectedSHA256) {
 		return fmt.Errorf("downloaded artifact SHA-256 does not match signed manifest")
+	}
+	return nil
+}
+
+// VerifyWindowsAMD64Artifact verifies both the signed-manifest hash and the
+// executable format. Hash verification alone does not prove that a downloaded
+// file is a runnable Windows x64 application.
+func VerifyWindowsAMD64Artifact(path, expectedSHA256 string) error {
+	if err := VerifyArtifact(path, expectedSHA256); err != nil {
+		return err
+	}
+	f, err := pe.Open(path)
+	if err != nil {
+		return fmt.Errorf("downloaded artifact is not a valid Windows PE executable: %w", err)
+	}
+	defer f.Close()
+	if f.FileHeader.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		return fmt.Errorf("downloaded executable is not Windows x64 (AMD64)")
+	}
+	if _, ok := f.OptionalHeader.(*pe.OptionalHeader64); !ok {
+		return fmt.Errorf("downloaded executable does not use the 64-bit Windows PE format")
+	}
+	return nil
+}
+
+// DownloadArtifact stages an update beside its final destination, verifies its
+// SHA-256 and Windows x64 PE structure, then atomically promotes it. It never
+// executes or replaces the running application. destination should be a
+// versioned file inside the application's update-staging directory.
+func DownloadArtifact(ctx context.Context, client *http.Client, artifactURL, destination, expectedSHA256 string, expectedSize int64, progress func(downloaded, total int64)) error {
+	if !shaPattern.MatchString(expectedSHA256) {
+		return fmt.Errorf("expected SHA-256 is invalid")
+	}
+	if expectedSize < 0 || expectedSize > MaxArtifactBytes {
+		return fmt.Errorf("expected artifact size is outside the permitted limit")
+	}
+	u, err := url.Parse(strings.TrimSpace(artifactURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return fmt.Errorf("update artifact URL must use HTTPS without embedded credentials")
+	}
+	if strings.TrimSpace(destination) == "" {
+		return fmt.Errorf("update staging destination is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+		return fmt.Errorf("create update staging directory: %w", err)
+	}
+	// Reuse an already staged artifact only when it still passes both checks.
+	if _, statErr := os.Stat(destination); statErr == nil {
+		if err := VerifyWindowsAMD64Artifact(destination, expectedSHA256); err == nil {
+			return nil
+		}
+		return fmt.Errorf("a file already exists at the staging destination but does not match this release; remove it or choose another staging name")
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Minute}
+	}
+	// Enforce HTTPS on every redirect, including when the caller supplies a
+	// custom client (for example, a test client with a custom TLS root).
+	clientCopy := *client
+	originalRedirect := clientCopy.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return fmt.Errorf("refusing non-HTTPS update redirect")
+		}
+		if len(via) >= 3 {
+			return fmt.Errorf("too many update redirects")
+		}
+		if originalRedirect != nil {
+			return originalRedirect(req, via)
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	resp, err := clientCopy.Do(req)
+	if err != nil {
+		return fmt.Errorf("update artifact download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("update artifact returned HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > MaxArtifactBytes || (expectedSize > 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedSize) {
+		return fmt.Errorf("update artifact size does not match the permitted or signed size")
+	}
+	maxBytes := MaxArtifactBytes
+	if expectedSize > 0 {
+		maxBytes = expectedSize
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(destination), ".instabox-update-*.part")
+	if err != nil {
+		return fmt.Errorf("create temporary update file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		_ = tmp.Close()
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		return err
+	}
+	h := sha256.New()
+	reader := &downloadProgressReader{reader: io.LimitReader(resp.Body, maxBytes+1), total: resp.ContentLength, callback: progress}
+	written, err := io.CopyBuffer(io.MultiWriter(tmp, h), reader, make([]byte, 128<<10))
+	if err != nil {
+		return fmt.Errorf("write staged update: %w", err)
+	}
+	if written > maxBytes {
+		return fmt.Errorf("update artifact exceeds the %d-byte download limit", maxBytes)
+	}
+	if expectedSize > 0 && written != expectedSize {
+		return fmt.Errorf("downloaded update size (%d bytes) does not match signed size (%d bytes)", written, expectedSize)
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(actual, expectedSHA256) {
+		return fmt.Errorf("downloaded artifact SHA-256 does not match signed manifest")
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("flush staged update: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := verifyWindowsAMD64PE(tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, destination); err != nil {
+		return fmt.Errorf("promote verified update into staging: %w", err)
+	}
+	keep = true
+	return nil
+}
+
+type downloadProgressReader struct {
+	reader   io.Reader
+	total    int64
+	read     int64
+	lastSent int64
+	callback func(downloaded, total int64)
+}
+
+func (r *downloadProgressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.read += int64(n)
+	if r.callback != nil && (r.read-r.lastSent >= 8<<20 || err == io.EOF) {
+		r.lastSent = r.read
+		r.callback(r.read, r.total)
+	}
+	return n, err
+}
+
+func verifyWindowsAMD64PE(path string) error {
+	f, err := pe.Open(path)
+	if err != nil {
+		return fmt.Errorf("downloaded artifact is not a valid Windows PE executable: %w", err)
+	}
+	defer f.Close()
+	if f.FileHeader.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		return fmt.Errorf("downloaded executable is not Windows x64 (AMD64)")
+	}
+	if _, ok := f.OptionalHeader.(*pe.OptionalHeader64); !ok {
+		return fmt.Errorf("downloaded executable does not use the 64-bit Windows PE format")
 	}
 	return nil
 }

@@ -254,6 +254,13 @@ func (e *Engine) DeleteSavedView(viewID string) error {
 	})
 }
 
+// IsMachineStale reports whether locally cached machine state is too old or uncertain
+// to present as a current provider observation. The same rule is shared by dashboard,
+// fleet health and saved/quick filters.
+func IsMachineStale(m Machine, now time.Time) bool {
+	return m.Uncertain || m.Seen.IsZero() || now.Sub(m.Seen) > 45*time.Second || strings.Contains(strings.ToLower(m.Health), "stale")
+}
+
 func FilterSavedView(s State, view SavedView, now time.Time) []Machine {
 	out := make([]Machine, 0)
 	groupNames := map[string]string{}
@@ -284,7 +291,7 @@ func FilterSavedView(s State, view SavedView, now time.Time) []Machine {
 		if view.CooldownOnly && !m.CooldownUntil.After(now) {
 			continue
 		}
-		if view.StaleOnly && !m.Uncertain && !strings.Contains(strings.ToLower(m.Health), "stale") {
+		if view.StaleOnly && !IsMachineStale(m, now) {
 			continue
 		}
 		if view.PendingOnly && !pending[m.ID] {
@@ -307,7 +314,7 @@ func FilterSavedView(s State, view SavedView, now time.Time) []Machine {
 		}
 		if view.StateFilter != "" && view.StateFilter != "ALL" {
 			if view.StateFilter == "STALE" {
-				if !m.Uncertain && !strings.Contains(strings.ToLower(m.Health), "stale") {
+				if !IsMachineStale(m, now) {
 					continue
 				}
 			} else if strings.ToUpper(m.State) != view.StateFilter {
@@ -360,7 +367,7 @@ func SummarizeFleet(s State, now time.Time) FleetHealthSummary {
 			continue
 		}
 		out.Machines++
-		if m.Uncertain || strings.Contains(strings.ToLower(m.Health), "stale") || m.Seen.IsZero() || now.Sub(m.Seen) > 45*time.Second {
+		if IsMachineStale(m, now) {
 			out.Stale++
 		}
 		if m.CooldownUntil.After(now) {
@@ -380,7 +387,7 @@ func SummarizeFleet(s State, now time.Time) FleetHealthSummary {
 		} else {
 			out.SSHNeedsSetup++
 		}
-		if !m.SSHCertificateExpiresAt.IsZero() && m.SSHCertificateExpiresAt.After(now) && m.SSHCertificateExpiresAt.Sub(now) <= 24*time.Hour {
+		if !m.SSHCertificateExpiresAt.IsZero() && m.SSHCertificateExpiresAt.After(now) && m.SSHCertificateExpiresAt.Sub(now) <= SSHCertificateWarningWindow {
 			out.ExpiringCertificates++
 		}
 	}
@@ -404,6 +411,8 @@ func NotificationEnabled(r NotificationRules, event string, now time.Time) bool 
 		enabled = r.AccountDegraded
 	case "certificate_expiry":
 		enabled = r.CertificateExpiry
+	case "resource_high":
+		enabled = true // additionally gated by persisted IntelligenceSettings
 	default:
 		return false
 	}
@@ -437,6 +446,89 @@ type SchedulePreview struct {
 	NextRun                                                   time.Time
 	Eligible                                                  bool
 	Reasons                                                   []string
+}
+
+// ScheduleTemplate is a safe, reusable preset. Templates only create saved schedules;
+// they never run immediately and all provider preconditions are checked again at dispatch.
+type ScheduleTemplate struct {
+	ID, Name, Description, Action, Recurrence, TimeZone, LocalTime string
+	Weekdays                                                       []time.Weekday
+}
+
+func BuiltInScheduleTemplates() []ScheduleTemplate {
+	weekdays := []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday}
+	return []ScheduleTemplate{
+		{ID: "weekday-start", Name: "Weekday start", Description: "Resume Monday–Friday at 09:00 local time", Action: "Resume", Recurrence: "WEEKLY", TimeZone: "Local", LocalTime: "09:00", Weekdays: append([]time.Weekday(nil), weekdays...)},
+		{ID: "weekday-stop", Name: "Weekday stop", Description: "Pause Monday–Friday at 18:00 local time", Action: "Pause", Recurrence: "WEEKLY", TimeZone: "Local", LocalTime: "18:00", Weekdays: append([]time.Weekday(nil), weekdays...)},
+		{ID: "daily-start", Name: "Daily start", Description: "Resume every day at 08:00 local time", Action: "Resume", Recurrence: "DAILY", TimeZone: "Local", LocalTime: "08:00"},
+		{ID: "daily-stop", Name: "Daily stop", Description: "Pause every day at 22:00 local time", Action: "Pause", Recurrence: "DAILY", TimeZone: "Local", LocalTime: "22:00"},
+	}
+}
+
+func sameWeekdays(a, b []time.Weekday) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	left := append([]time.Weekday(nil), a...)
+	right := append([]time.Weekday(nil), b...)
+	sort.Slice(left, func(i, j int) bool { return left[i] < left[j] })
+	sort.Slice(right, func(i, j int) bool { return right[i] < right[j] })
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// scheduleConflict detects duplicate or opposing actions scheduled for the same machine
+// and wall-clock occurrence. Paused/cancelled schedules do not reserve a time slot.
+func scheduleConflict(s State, candidate Task, ignoreID string) string {
+	for _, existing := range s.Tasks {
+		if existing.ID == ignoreID || existing.Machine != candidate.Machine || !existing.Enabled || existing.Paused {
+			continue
+		}
+		er := strings.ToUpper(existing.Recurrence)
+		cr := strings.ToUpper(candidate.Recurrence)
+		if er == "" {
+			er = "ONCE"
+		}
+		if cr == "" {
+			cr = "ONCE"
+		}
+		conflict := false
+		if er == "ONCE" && cr == "ONCE" {
+			delta := existing.At.Sub(candidate.At)
+			if delta < 0 {
+				delta = -delta
+			}
+			conflict = delta < time.Minute
+		} else if (er == "DAILY" || er == "WEEKLY") && (cr == "DAILY" || cr == "WEEKLY") && strings.EqualFold(existing.TimeZone, candidate.TimeZone) && existing.LocalTime == candidate.LocalTime {
+			if er == "DAILY" || cr == "DAILY" {
+				conflict = true // a daily schedule overlaps every selected weekly day
+			} else {
+				for _, day := range existing.Weekdays {
+					for _, candidateDay := range candidate.Weekdays {
+						if day == candidateDay {
+							conflict = true
+							break
+						}
+					}
+					if conflict {
+						break
+					}
+				}
+			}
+		}
+		if conflict {
+			name := existing.Name
+			if name == "" {
+				name = existing.Action + " schedule"
+			}
+			return name
+		}
+	}
+	return ""
 }
 
 func (e *Engine) PreviewSchedule(mid, action, recurrence, zone, localTime string, weekdays []time.Weekday, now time.Time) (SchedulePreview, error) {
@@ -492,6 +584,14 @@ func (e *Engine) PreviewSchedule(mid, action, recurrence, zone, localTime string
 		return preview, err
 	}
 	preview.NextRun = next
+	candidate := Task{Machine: mid, Action: action, At: next, Enabled: true, Recurrence: strings.ToUpper(recurrence), TimeZone: zone, LocalTime: localTime, Weekdays: append([]time.Weekday(nil), weekdays...)}
+	if zone == "" {
+		candidate.TimeZone = "Local"
+	}
+	if conflict := scheduleConflict(e.st, candidate, ""); conflict != "" {
+		preview.Eligible = false
+		preview.Reasons = append(preview.Reasons, "Conflicts with existing schedule: "+conflict)
+	}
 	return preview, nil
 }
 
@@ -533,6 +633,12 @@ func ValidateProductState(s State) error {
 			return fmt.Errorf("saved view has an unsupported state filter")
 		}
 	}
+	if s.Intelligence.CPUWarningPct != 0 && (s.Intelligence.CPUWarningPct < 50 || s.Intelligence.CPUWarningPct > 100) {
+		return fmt.Errorf("CPU resource alert threshold must be between 50 and 100 percent")
+	}
+	if s.Intelligence.MemoryWarningPct != 0 && (s.Intelligence.MemoryWarningPct < 50 || s.Intelligence.MemoryWarningPct > 100) {
+		return fmt.Errorf("memory resource alert threshold must be between 50 and 100 percent")
+	}
 	if s.UpdateManifestURL != "" {
 		if len(s.UpdateManifestURL) > 2048 {
 			return fmt.Errorf("update manifest URL is too long")
@@ -559,6 +665,22 @@ func ValidateProductState(s State) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) SetIntelligenceSettings(settings IntelligenceSettings) error {
+	if settings.CPUWarningPct < 50 || settings.CPUWarningPct > 100 {
+		return fmt.Errorf("CPU warning threshold must be between 50 and 100 percent")
+	}
+	if settings.MemoryWarningPct < 50 || settings.MemoryWarningPct > 100 {
+		return fmt.Errorf("memory warning threshold must be between 50 and 100 percent")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		s.Intelligence = settings
+		addEvent(s, "Fleet Intelligence", "Resource alert settings", fmt.Sprintf("CPU %d%% · Memory %d%% · Enabled %t", settings.CPUWarningPct, settings.MemoryWarningPct, settings.ResourceAlertsEnabled), time.Now().UTC())
+		return nil
+	})
 }
 
 func (e *Engine) SetUpdateManifestURL(value string) error {
@@ -673,6 +795,11 @@ func (e *Engine) PreviewOneTimeSchedule(mid, action string, at, now time.Time) (
 	if ai >= 0 && e.st.Accounts[ai].RateLimitedUntil.After(now) {
 		preview.Eligible = false
 		preview.Reasons = append(preview.Reasons, "Workspace is rate-limited until "+e.st.Accounts[ai].RateLimitedUntil.Local().Format(time.RFC3339))
+	}
+	candidate := Task{Machine: mid, Action: action, At: at.UTC(), Enabled: true, Recurrence: "ONCE"}
+	if conflict := scheduleConflict(e.st, candidate, ""); conflict != "" {
+		preview.Eligible = false
+		preview.Reasons = append(preview.Reasons, "Conflicts with existing schedule: "+conflict)
 	}
 	return preview, nil
 }

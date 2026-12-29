@@ -33,10 +33,13 @@ const (
 var magic = []byte{'I', 'B', 'C', 'C', 'B', 'K', '0', '1'}
 
 type UISettings struct {
-	Scale                float64 `json:"scale"`
-	NotificationsEnabled bool    `json:"notificationsEnabled"`
-	StartupEnabled       bool    `json:"startupEnabled,omitempty"`
-	StartMinimized       bool    `json:"startMinimized,omitempty"`
+	Scale                       float64 `json:"scale"`
+	NotificationsEnabled        bool    `json:"notificationsEnabled"`
+	StartupEnabled              bool    `json:"startupEnabled,omitempty"`
+	StartMinimized              bool    `json:"startMinimized,omitempty"`
+	AutomaticDatabaseBackups    bool    `json:"automaticDatabaseBackups,omitempty"`
+	DatabaseBackupIntervalHours int     `json:"databaseBackupIntervalHours,omitempty"`
+	DatabaseBackupRetention     int     `json:"databaseBackupRetention,omitempty"`
 }
 
 type Bundle struct {
@@ -95,6 +98,15 @@ func ValidateBundle(bundle Bundle) error {
 	}
 	if bundle.UI.StartMinimized && !bundle.UI.StartupEnabled {
 		return fmt.Errorf("backup requests minimized startup while Windows startup is disabled")
+	}
+	if bundle.UI.DatabaseBackupIntervalHours != 0 && (bundle.UI.DatabaseBackupIntervalHours < 1 || bundle.UI.DatabaseBackupIntervalHours > 168) {
+		return fmt.Errorf("backup contains an invalid automatic database backup interval")
+	}
+	if bundle.UI.DatabaseBackupRetention != 0 && (bundle.UI.DatabaseBackupRetention < 1 || bundle.UI.DatabaseBackupRetention > 30) {
+		return fmt.Errorf("backup contains an invalid automatic database backup retention")
+	}
+	if bundle.UI.AutomaticDatabaseBackups && (bundle.UI.DatabaseBackupIntervalHours == 0 || bundle.UI.DatabaseBackupRetention == 0) {
+		return fmt.Errorf("backup enables automatic database backups without a valid interval and retention")
 	}
 	return core.ValidatePortableSnapshot(bundle.Snapshot)
 }

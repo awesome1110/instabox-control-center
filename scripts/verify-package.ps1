@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
-$exe = Join-Path (Get-Location) 'dist\InstaBoxControlCenter_v1.0.2.exe'
+$version = (Get-Content .\VERSION -Raw).Trim()
+$exe = Join-Path (Get-Location) "dist\InstaBoxControlCenter_v$version.exe"
 if (!(Test-Path $exe)) { throw "Missing executable: $exe" }
 $bytes = [IO.File]::ReadAllBytes($exe)
 if ($bytes.Length -lt 1MB) { throw 'Executable is unexpectedly small.' }
@@ -15,5 +16,5 @@ $hashFile = "$exe.sha256"
 if (!(Test-Path $hashFile)) { throw 'Missing SHA-256 sidecar.' }
 $expectedHash = ((Get-Content $hashFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
 if ($actualHash -ne $expectedHash) { throw 'SHA-256 sidecar does not match the executable.' }
-Write-Host "Verified Windows x64 executable: $exe ($([math]::Round($bytes.Length / 1MB, 2)) MiB)" -ForegroundColor Green
+Write-Host "Verified Windows x64 executable v$version`: $exe ($([math]::Round($bytes.Length / 1MB, 2)) MiB)" -ForegroundColor Green
 Write-Host "SHA-256: $actualHash" -ForegroundColor Cyan

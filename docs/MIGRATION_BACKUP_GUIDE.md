@@ -4,7 +4,7 @@
 
 The encrypted `.ibccbackup` file contains the app's real account/workspace records, API keys, VPS metadata and settings, runtime sessions, operation history, schedules, SSH aliases, account-scoped OpenSSH private/public key pairs, theme, polling interval, display scale, notification preference, Windows startup enabled state and start-minimized preference.
 
-Short-lived SSH user certificates are intentionally not included. On import, the application reissues them through the correct workspace API key and rebuilds only InstaBox-managed SSH config/host-CA entries. Unrelated personal SSH keys and unmanaged OpenSSH config entries are not copied.
+SSH user certificates (requested for 24 hours) are intentionally not included. On import, the application reissues them for 24 hours through the correct workspace API key and rebuilds only InstaBox-managed SSH config/host-CA entries. Unrelated personal SSH keys and unmanaged OpenSSH config entries are not copied.
 
 ## Export before reinstalling Windows
 

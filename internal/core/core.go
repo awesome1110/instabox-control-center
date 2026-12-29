@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/csv"
@@ -22,15 +23,28 @@ import (
 	"instabox.local/controlcenter/internal/sshconfig"
 )
 
-const Version = "1.0.2"
+const Version = "2.1.5"
+
+// SSHCertificateWarningWindow keeps 24-hour certificates out of the expiring
+// state immediately after issuance while still giving a useful renewal window.
+const SSHCertificateWarningWindow = 2 * time.Hour
+
+// SSHCertificateAutoRenewWindow refreshes managed aliases before their 24-hour
+// provider certificate expires. The local Host alias itself is not expiring.
+const SSHCertificateAutoRenewWindow = 2 * time.Hour
+const SSHCertificateAutoRenewRetry = 5 * time.Minute
 
 type Machine struct {
 	ID, ProviderID, Account, Name, Template, Region, State, Health string
 	OperationID, ProviderState                                     string
 	SSHAlias                                                       string
+	SSHAutoOff                                                     bool
+	Location                                                       string
+	LocationAt                                                     time.Time
 	SSHPrivateKeyPath, SSHCertificatePath, SSHKnownHostsPath       string
 	SSHHost, SSHUsername                                           string
 	SSHPort                                                        int
+	DesktopWidth, DesktopHeight                                    int
 	SSHCertificateExpiresAt                                        time.Time
 	SSHCertificateExpiryNotifiedAt                                 time.Time
 	GroupID                                                        string
@@ -47,6 +61,9 @@ type Machine struct {
 	CooldownReason                                                 string
 	CooldownNotificationPending                                    bool
 	AutoReconnectSSH, SSHReconnectReady                            bool
+	AlwaysOn, AlwaysOnDryRun                                       bool
+	AlwaysOnLastAttempt                                            time.Time
+	AlwaysOnAttempts                                               int
 	Demo                                                           bool
 	Seen                                                           time.Time
 	Sessions                                                       []Session
@@ -70,10 +87,12 @@ type Account struct {
 type Event struct {
 	At                      time.Time
 	Machine, Action, Result string
+	TaskID                  string `json:"taskId,omitempty"`
 }
 type Operation struct {
 	ID, AccountID, MachineID, ProviderMachineID      string
 	Action, State, ProviderID, IdempotencyKey, Error string
+	TaskID                                           string `json:"taskId,omitempty"`
 	CreatedAt, UpdatedAt                             time.Time
 	SubmissionPhaseKnown                             bool   `json:"submissionPhaseKnown,omitempty"`
 	SubmissionAttempted                              bool   `json:"submissionAttempted,omitempty"`
@@ -83,13 +102,22 @@ type Task struct {
 	ID, Machine, Action string
 	At                  time.Time // next scheduled instant (UTC)
 	Enabled             bool
+	Paused              bool `json:"paused,omitempty"`
+	Dispatching         bool `json:"dispatching,omitempty"`
 	Demo                bool
+	Name                string         `json:"name,omitempty"`
+	TemplateID          string         `json:"templateId,omitempty"`
 	Recurrence          string         `json:"recurrence,omitempty"` // ONCE, DAILY, WEEKLY
 	TimeZone            string         `json:"timeZone,omitempty"`
 	LocalTime           string         `json:"localTime,omitempty"` // HH:MM in TimeZone
 	Weekdays            []time.Weekday `json:"weekdays,omitempty"`
 	Runs                int            `json:"runs,omitempty"`
+	MissedRuns          int            `json:"missedRuns,omitempty"`
+	CreatedAt           time.Time      `json:"createdAt,omitempty"`
 	LastRunAt           time.Time      `json:"lastRunAt,omitempty"`
+	LastAttemptAt       time.Time      `json:"lastAttemptAt,omitempty"`
+	LastResult          string         `json:"lastResult,omitempty"`
+	LastError           string         `json:"lastError,omitempty"`
 }
 type Group struct {
 	ID, Name, Color      string
@@ -114,6 +142,18 @@ func DefaultNotificationRules() NotificationRules {
 	return NotificationRules{CooldownStart: true, CooldownWarning: true, CooldownEnd: true, OperationSuccess: true, OperationFailure: true, AccountDegraded: true, CertificateExpiry: true, WarningMinutes: 10, QuietStart: "22:00", QuietEnd: "07:00", TimeZone: "Local"}
 }
 
+// IntelligenceSettings controls resource-threshold alerts. Resource samples are
+// evaluated only while the user has the VPS Metrics monitor in the foreground.
+type IntelligenceSettings struct {
+	ResourceAlertsEnabled bool `json:"resourceAlertsEnabled"`
+	CPUWarningPct         int  `json:"cpuWarningPct"`
+	MemoryWarningPct      int  `json:"memoryWarningPct"`
+}
+
+func DefaultIntelligenceSettings() IntelligenceSettings {
+	return IntelligenceSettings{ResourceAlertsEnabled: true, CPUWarningPct: 85, MemoryWarningPct: 90}
+}
+
 type State struct {
 	Machines          []Machine
 	Accounts          []Account
@@ -123,6 +163,7 @@ type State struct {
 	Groups            []Group
 	SavedViews        []SavedView
 	Notifications     NotificationRules
+	Intelligence      IntelligenceSettings `json:"intelligence,omitempty"`
 	AutomationPaused  bool
 	UpdateManifestURL string
 	Light             bool
@@ -134,6 +175,15 @@ type State struct {
 type SSHKeyMaterial struct {
 	Private []byte
 	Public  []byte
+}
+
+// RemoteDesktopSession contains only transient provider session data. Its URL
+// is a bearer credential and is deliberately never persisted in application state.
+type RemoteDesktopSession struct {
+	Stream          DesktopStream
+	Status          DesktopStatus
+	RequestedWidth  int
+	RequestedHeight int
 }
 
 // PortableSnapshot contains the complete user-owned application state and the secrets
@@ -165,6 +215,11 @@ type Engine struct {
 	machineBusy       map[string]bool
 	operationSem      map[string]chan struct{}
 	sshRefreshBusy    map[string]bool
+	noAutoAlias       bool // tests only
+	caRepairDone      bool
+	sshRefreshRetryAt map[string]time.Time
+	locBusy           map[string]bool
+	locRetryAt        map[string]time.Time
 	runtimeBase       map[string]time.Duration
 	runtimeAnchor     map[string]time.Time
 	stop              chan struct{}
@@ -274,6 +329,18 @@ func NewWithAPI(store Store, api *API) (*Engine, error) {
 	if s.Notifications == (NotificationRules{}) {
 		s.Notifications = DefaultNotificationRules()
 	}
+	// Older state files have no intelligence settings. A non-zero threshold pair
+	// distinguishes an intentional disabled setting from an unmigrated record.
+	if s.Intelligence.CPUWarningPct == 0 && s.Intelligence.MemoryWarningPct == 0 {
+		s.Intelligence = DefaultIntelligenceSettings()
+	} else {
+		if s.Intelligence.CPUWarningPct == 0 {
+			s.Intelligence.CPUWarningPct = 85
+		}
+		if s.Intelligence.MemoryWarningPct == 0 {
+			s.Intelligence.MemoryWarningPct = 90
+		}
+	}
 	if s.Poll == 0 {
 		// A new installation starts empty. Real VPS inventory is populated only
 		// after the user connects an InstaBox workspace and the API returns it.
@@ -296,7 +363,7 @@ func NewWithAPI(store Store, api *API) (*Engine, error) {
 			s.Accounts[i].Health = "Reconnect required"
 		}
 	}
-	e := &Engine{st: s, store: store, keys: map[string]string{}, api: api, busy: map[string]bool{}, machineBusy: map[string]bool{}, operationSem: map[string]chan struct{}{}, sshRefreshBusy: map[string]bool{}, runtimeBase: map[string]time.Duration{}, runtimeAnchor: map[string]time.Time{}, stop: make(chan struct{}), recoveryDone: make(chan struct{})}
+	e := &Engine{st: s, store: store, keys: map[string]string{}, api: api, busy: map[string]bool{}, machineBusy: map[string]bool{}, operationSem: map[string]chan struct{}{}, sshRefreshBusy: map[string]bool{}, sshRefreshRetryAt: map[string]time.Time{}, locBusy: map[string]bool{}, locRetryAt: map[string]time.Time{}, runtimeBase: map[string]time.Duration{}, runtimeAnchor: map[string]time.Time{}, stop: make(chan struct{}), recoveryDone: make(chan struct{})}
 	if cs, ok := store.(CredentialStore); ok {
 		// Remove any credential references left by the old synthetic demo accounts.
 		for aid := range demoAccounts {
@@ -320,8 +387,21 @@ func NewWithAPI(store Store, api *API) (*Engine, error) {
 	}
 	// Backfill task mode for v0.3 JSON records, which did not persist the Demo flag.
 	for i := range e.st.Tasks {
-		if m, ok := Find(e.st, e.st.Tasks[i].Machine); ok && m.Demo {
-			e.st.Tasks[i].Demo = true
+		task := &e.st.Tasks[i]
+		if m, ok := Find(e.st, task.Machine); ok && m.Demo {
+			task.Demo = true
+		}
+		if task.CreatedAt.IsZero() {
+			task.CreatedAt = now
+		}
+		if task.Dispatching {
+			task.Dispatching = false
+			if task.Recurrence == "" || strings.EqualFold(task.Recurrence, "ONCE") {
+				task.Enabled = false
+			}
+			task.LastResult = "INTERRUPTED · NOT REPLAYED"
+			task.LastError = "Application restarted during schedule dispatch. The lifecycle action was not replayed; review provider state before creating another schedule."
+			addTaskEvent(&e.st, task.ID, task.Machine, task.Action, task.LastResult+" · "+task.LastError, now)
 		}
 	}
 	for i := range e.st.Operations {
@@ -338,10 +418,35 @@ func NewWithAPI(store Store, api *API) (*Engine, error) {
 			op.State = "INTERRUPTED"
 			op.Error = "Application restarted during an operation. Provider state will be reconciled; an ambiguous request will never be replayed automatically."
 			op.UpdatedAt = now
+			if op.TaskID != "" {
+				for ti := range e.st.Tasks {
+					task := &e.st.Tasks[ti]
+					if task.ID != op.TaskID {
+						continue
+					}
+					task.LastResult = "INTERRUPTED · RECONCILIATION REQUIRED"
+					task.LastError = op.Error
+					addTaskEvent(&e.st, task.ID, op.MachineID, op.Action, task.LastResult+" · "+op.Error, now)
+					break
+				}
+			}
 		}
 	}
 	for i := range e.st.Machines {
 		e.resetRuntimeAnchorLocked(e.st.Machines[i].ID, now)
+	}
+	activeSchedules, pausedSchedules := 0, 0
+	for _, task := range e.st.Tasks {
+		if task.Enabled {
+			if task.Paused {
+				pausedSchedules++
+			} else {
+				activeSchedules++
+			}
+		}
+	}
+	if activeSchedules+pausedSchedules > 0 {
+		addEvent(&e.st, "Automation", "Automation startup recovery", fmt.Sprintf("RESTORED %d ACTIVE / %d PAUSED SCHEDULES · DUE RUNS WILL BE REVALIDATED · MISSED RUNS WILL BE SKIPPED", activeSchedules, pausedSchedules), now)
 	}
 	if err = store.Save(e.st); err != nil {
 		return nil, err
@@ -424,8 +529,19 @@ func addEvent(s *State, m, a, r string, now time.Time) {
 	}
 }
 
+func addTaskEvent(s *State, taskID, machine, action, result string, now time.Time) {
+	addEvent(s, machine, action, result, now)
+	if taskID != "" && len(s.Events) > 0 {
+		s.Events[0].TaskID = taskID
+	}
+}
+
 func Observe(m *Machine, state string, now time.Time) {
-	if !m.Seen.IsZero() && !now.After(m.Seen) {
+	// Ignore only observations that are strictly older than the last one. An equal
+	// timestamp is legitimate: on Windows the clock ticks coarsely, so a state
+	// change can be stamped in the same tick as the previous observation and must
+	// not be dropped.
+	if !m.Seen.IsZero() && now.Before(m.Seen) {
 		return
 	}
 	continuous := !m.Uncertain && m.State == "RUNNING" && now.Sub(m.Seen) <= 45*time.Second && len(m.Sessions) > 0
@@ -708,6 +824,17 @@ func (e *Engine) Action(mid, action string) error {
 }
 
 func (e *Engine) QueueAction(mid, action string) error {
+	return e.queueAction(mid, action, "")
+}
+
+func (e *Engine) queueScheduledAction(taskID, mid, action string) error {
+	if taskID == "" {
+		return fmt.Errorf("scheduled action is missing its task identity")
+	}
+	return e.queueAction(mid, action, taskID)
+}
+
+func (e *Engine) queueAction(mid, action, taskID string) error {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -723,6 +850,23 @@ func (e *Engine) QueueAction(mid, action string) error {
 		return fmt.Errorf("machine not found")
 	}
 	m := e.st.Machines[i]
+	if taskID != "" {
+		if e.st.AutomationPaused {
+			e.mu.Unlock()
+			return fmt.Errorf("global automation was paused before dispatch")
+		}
+		validTask := false
+		for _, task := range e.st.Tasks {
+			if task.ID == taskID && task.Machine == mid && task.Action == action && task.Enabled && !task.Paused && task.Dispatching {
+				validTask = true
+				break
+			}
+		}
+		if !validTask {
+			e.mu.Unlock()
+			return fmt.Errorf("scheduled task was paused, cancelled or superseded before dispatch")
+		}
+	}
 	if m.Demo {
 		e.mu.Unlock()
 		return fmt.Errorf("demo machines use the demo action method")
@@ -766,10 +910,27 @@ func (e *Engine) QueueAction(mid, action string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("unsupported lifecycle action")
 	}
-	op := Operation{ID: id(), AccountID: m.Account, MachineID: m.ID, ProviderMachineID: m.ProviderID, Action: action, State: "QUEUED", IdempotencyKey: id(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), SubmissionPhaseKnown: true}
+	op := Operation{ID: id(), AccountID: m.Account, MachineID: m.ID, ProviderMachineID: m.ProviderID, Action: action, State: "QUEUED", IdempotencyKey: id(), TaskID: taskID, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), SubmissionPhaseKnown: true}
 	if err := e.change(func(s *State) error {
 		s.Operations = append([]Operation{op}, s.Operations...)
-		addEvent(s, m.Name, action, "QUEUED", op.CreatedAt)
+		addTaskEvent(s, taskID, m.Name, action, "QUEUED", op.CreatedAt)
+		if taskID != "" {
+			for ti := range s.Tasks {
+				task := &s.Tasks[ti]
+				if task.ID != taskID {
+					continue
+				}
+				task.Dispatching = false
+				if task.Recurrence == "" || strings.EqualFold(task.Recurrence, "ONCE") {
+					task.Enabled = false
+				}
+				task.Runs++
+				task.LastAttemptAt = op.CreatedAt
+				task.LastResult = "QUEUED"
+				task.LastError = ""
+				break
+			}
+		}
 		return nil
 	}); err != nil {
 		e.mu.Unlock()
@@ -874,7 +1035,7 @@ func (e *Engine) markSubmissionAttempted(opID string) error {
 				op.SubmissionAttempted = true
 				op.State = "SUBMITTING"
 				op.UpdatedAt = time.Now().UTC()
-				addEvent(s, op.MachineID, op.Action, "SUBMISSION ATTEMPT DURABLY RECORDED", op.UpdatedAt)
+				addTaskEvent(s, op.TaskID, op.MachineID, op.Action, "SUBMISSION ATTEMPT DURABLY RECORDED", op.UpdatedAt)
 				return nil
 			}
 		}
@@ -923,7 +1084,7 @@ func (e *Engine) setOperation(opID, state, providerID, message string) error {
 					op.Error = message
 				}
 				op.UpdatedAt = time.Now().UTC()
-				addEvent(s, op.MachineID, op.Action, op.State, op.UpdatedAt)
+				addTaskEvent(s, op.TaskID, op.MachineID, op.Action, op.State, op.UpdatedAt)
 				return nil
 			}
 		}
@@ -953,12 +1114,28 @@ func (e *Engine) finishOperation(opID, state, message string, remote *RemoteMach
 					m.Health = "Connected"
 				}
 			}
-			addEvent(s, op.MachineID, op.Action, state+func() string {
+			addTaskEvent(s, op.TaskID, op.MachineID, op.Action, state+func() string {
 				if message != "" {
 					return ": " + message
 				}
 				return ""
 			}(), op.UpdatedAt)
+			if op.TaskID != "" {
+				for ti := range s.Tasks {
+					task := &s.Tasks[ti]
+					if task.ID != op.TaskID {
+						continue
+					}
+					task.LastRunAt = op.UpdatedAt
+					task.LastResult = state
+					if state == "SUCCEEDED" {
+						task.LastError = ""
+					} else {
+						task.LastError = message
+					}
+					break
+				}
+			}
 			return nil
 		}
 		return fmt.Errorf("operation not found")
@@ -1516,6 +1693,10 @@ func ParseWeekdays(value string) ([]time.Weekday, error) {
 }
 
 func (e *Engine) ScheduleRecurring(mid, action, recurrence, zone, localTime string, weekdays []time.Weekday) error {
+	return e.ScheduleRecurringNamed(mid, action, recurrence, zone, localTime, weekdays, "", "")
+}
+
+func (e *Engine) ScheduleRecurringNamed(mid, action, recurrence, zone, localTime string, weekdays []time.Weekday, name, templateID string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.change(func(s *State) error {
@@ -1523,13 +1704,17 @@ func (e *Engine) ScheduleRecurring(mid, action, recurrence, zone, localTime stri
 		if !ok || (action != "Pause" && action != "Resume") {
 			return fmt.Errorf("invalid recurring schedule")
 		}
+		if s.AutomationPaused {
+			return fmt.Errorf("global automation is paused; resume it before creating a schedule")
+		}
 		if !m.Demo {
 			ai := accountIndex(s, m.Account)
 			if ai < 0 || !s.Accounts[ai].Enabled || e.keys[m.Account] == "" {
 				return fmt.Errorf("live account must be connected and enabled before scheduling")
 			}
 		}
-		next, err := NextScheduledOccurrence(time.Now(), recurrence, zone, localTime, weekdays)
+		now := time.Now().UTC()
+		next, err := NextScheduledOccurrence(now, recurrence, zone, localTime, weekdays)
 		if err != nil {
 			return err
 		}
@@ -1537,21 +1722,38 @@ func (e *Engine) ScheduleRecurring(mid, action, recurrence, zone, localTime stri
 		if tz == "" {
 			tz = "Local"
 		}
+		if name == "" {
+			name = strings.ToUpper(recurrence) + " " + strings.ToLower(action)
+		}
+		name = strings.TrimSpace(name)
+		if len([]rune(name)) > 64 || strings.ContainsAny(name, "\r\n\x00") {
+			return fmt.Errorf("schedule name must be at most 64 characters")
+		}
 		dayCopy := append([]time.Weekday(nil), weekdays...)
-		task := Task{ID: id(), Machine: mid, Action: action, At: next, Enabled: true, Demo: m.Demo, Recurrence: strings.ToUpper(recurrence), TimeZone: tz, LocalTime: localTime, Weekdays: dayCopy}
+		task := Task{ID: id(), Machine: mid, Action: action, Name: name, TemplateID: templateID, At: next, Enabled: true, Demo: m.Demo, Recurrence: strings.ToUpper(recurrence), TimeZone: tz, LocalTime: localTime, Weekdays: dayCopy, CreatedAt: now}
+		if conflict := scheduleConflict(*s, task, ""); conflict != "" {
+			return fmt.Errorf("schedule conflicts with %s", conflict)
+		}
 		s.Tasks = append(s.Tasks, task)
-		addEvent(s, m.Name, "Schedule "+action, "CREATED · "+task.Recurrence+" · "+task.LocalTime+" "+task.TimeZone, time.Now().UTC())
+		addTaskEvent(s, task.ID, m.Name, "Schedule "+action, "CREATED · "+task.Name+" · "+task.Recurrence+" · "+task.LocalTime+" "+task.TimeZone, now)
 		return nil
 	})
 }
 
 func (e *Engine) Schedule(mid, action string, at time.Time) error {
+	return e.ScheduleNamed(mid, action, at, "")
+}
+
+func (e *Engine) ScheduleNamed(mid, action string, at time.Time, name string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.change(func(s *State) error {
 		m, ok := Find(*s, mid)
 		if !ok || !at.After(time.Now()) || (action != "Pause" && action != "Resume") {
-			return fmt.Errorf("invalid schedule")
+			return fmt.Errorf("invalid one-time schedule")
+		}
+		if s.AutomationPaused {
+			return fmt.Errorf("global automation is paused; resume it before creating a schedule")
 		}
 		if !m.Demo {
 			ai := accountIndex(s, m.Account)
@@ -1559,19 +1761,95 @@ func (e *Engine) Schedule(mid, action string, at time.Time) error {
 				return fmt.Errorf("live account must be connected and enabled before scheduling")
 			}
 		}
-		s.Tasks = append(s.Tasks, Task{ID: id(), Machine: mid, Action: action, At: at.UTC(), Enabled: true, Demo: m.Demo})
-		addEvent(s, m.Name, "Schedule "+action, "CREATED", time.Now().UTC())
+		if name == "" {
+			name = "One-time " + strings.ToLower(action)
+		}
+		name = strings.TrimSpace(name)
+		if len([]rune(name)) > 64 || strings.ContainsAny(name, "\r\n\x00") {
+			return fmt.Errorf("schedule name must be at most 64 characters")
+		}
+		now := time.Now().UTC()
+		task := Task{ID: id(), Machine: mid, Action: action, Name: name, At: at.UTC(), Enabled: true, Demo: m.Demo, Recurrence: "ONCE", TimeZone: "Local", CreatedAt: now}
+		if conflict := scheduleConflict(*s, task, ""); conflict != "" {
+			return fmt.Errorf("schedule conflicts with %s", conflict)
+		}
+		s.Tasks = append(s.Tasks, task)
+		addTaskEvent(s, task.ID, m.Name, "Schedule "+action, "CREATED · "+task.Name+" · ONCE · "+at.Local().Format("2006-01-02 15:04:05 MST"), now)
 		return nil
 	})
 }
+
+// SetTaskPaused temporarily suspends a saved schedule without deleting it.
+// Resuming a recurring schedule computes the next future wall-clock occurrence;
+// it never catches up by replaying missed runs.
+func (e *Engine) SetTaskPaused(taskID string, paused bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		for i := range s.Tasks {
+			task := &s.Tasks[i]
+			if task.ID != taskID || !task.Enabled {
+				continue
+			}
+			if task.Dispatching {
+				return fmt.Errorf("schedule is currently being dispatched; wait for the operation result")
+			}
+			if task.Paused == paused {
+				return nil
+			}
+			now := time.Now().UTC()
+			if paused {
+				task.Paused = true
+				addTaskEvent(s, task.ID, task.Machine, "Schedule "+task.Action, "PAUSED BY USER", now)
+				return nil
+			}
+			if task.Recurrence == "DAILY" || task.Recurrence == "WEEKLY" {
+				next, err := NextScheduledOccurrence(now, task.Recurrence, task.TimeZone, task.LocalTime, task.Weekdays)
+				if err != nil {
+					return err
+				}
+				candidate := *task
+				candidate.At, candidate.Paused = next, false
+				if conflict := scheduleConflict(*s, candidate, task.ID); conflict != "" {
+					return fmt.Errorf("cannot resume schedule because it conflicts with %s", conflict)
+				}
+				task.At = next
+			} else if !task.At.After(now) {
+				task.Enabled = false
+				task.Paused = false
+				task.MissedRuns++
+				task.LastAttemptAt = now
+				task.LastResult = "MISSED · SKIPPED WHILE PAUSED"
+				task.LastError = "One-time schedule elapsed while paused; it was not replayed."
+				addTaskEvent(s, task.ID, task.Machine, "Schedule "+task.Action, task.LastResult+" · "+task.LastError, now)
+				return nil
+			} else {
+				candidate := *task
+				candidate.Paused = false
+				if conflict := scheduleConflict(*s, candidate, task.ID); conflict != "" {
+					return fmt.Errorf("cannot resume schedule because it conflicts with %s", conflict)
+				}
+			}
+			task.Paused = false
+			addTaskEvent(s, task.ID, task.Machine, "Schedule "+task.Action, "RESUMED BY USER · NEXT RUN "+task.At.Local().Format("2006-01-02 15:04 MST"), now)
+			return nil
+		}
+		return fmt.Errorf("active schedule not found")
+	})
+}
+
 func (e *Engine) Cancel(tid string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.change(func(s *State) error {
 		for i := range s.Tasks {
 			if s.Tasks[i].ID == tid && s.Tasks[i].Enabled {
+				if s.Tasks[i].Dispatching {
+					return fmt.Errorf("schedule is currently being dispatched; wait for the operation result")
+				}
 				s.Tasks[i].Enabled = false
-				addEvent(s, tid, "Cancel schedule", "CANCELLED", time.Now().UTC())
+				s.Tasks[i].Paused = false
+				addTaskEvent(s, tid, s.Tasks[i].Machine, "Cancel schedule", "CANCELLED BY USER", time.Now().UTC())
 				return nil
 			}
 		}
@@ -1631,6 +1909,134 @@ func (e *Engine) SetAutoReconnectSSH(mid string, enabled bool) error {
 		addEvent(s, m.Name, "Cooldown reconnect", result, time.Now().UTC())
 		return nil
 	})
+}
+
+const (
+	// AlwaysOnMinGap is the minimum spacing between automatic resume attempts.
+	AlwaysOnMinGap = 5 * time.Minute
+	// AlwaysOnSettle is how long a machine must have been observed PAUSED before
+	// a resume is attempted, so provider cooldown metadata can arrive first.
+	AlwaysOnSettle = 2 * time.Minute
+	// AlwaysOnMaxAttempts is the number of consecutive resume attempts that may
+	// fail to produce a RUNNING machine before always-on disables itself.
+	AlwaysOnMaxAttempts = 3
+)
+
+// SetAlwaysOn marks a real machine as one that should be resumed whenever it is
+// paused and the provider's maximum-runtime cooldown is over. It never resumes
+// early, never pauses/resumes to extend a run and never generates activity.
+func (e *Engine) SetAlwaysOn(mid string, enabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		m := &s.Machines[i]
+		if m.Demo {
+			return fmt.Errorf("always-on is available only for real InstaBox machines")
+		}
+		m.AlwaysOn, m.AlwaysOnAttempts, m.AlwaysOnLastAttempt = enabled, 0, time.Time{}
+		if !enabled {
+			m.AlwaysOnDryRun = false
+		}
+		if enabled {
+			addEvent(s, m.Name, "Always-on", "ENABLED · WILL RESUME ONLY AFTER PROVIDER COOLDOWN ENDS", time.Now().UTC())
+		} else {
+			addEvent(s, m.Name, "Always-on", "DISABLED BY USER", time.Now().UTC())
+		}
+		return nil
+	})
+}
+
+// SetAlwaysOnDryRun switches an always-on machine between live and dry-run
+// mode. In dry-run mode the same checks run, but no Resume request is ever sent;
+// the event log records what would have happened.
+func (e *Engine) SetAlwaysOnDryRun(mid string, dry bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		i := machineIndex(s, mid)
+		if i < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		m := &s.Machines[i]
+		if !m.AlwaysOn {
+			return fmt.Errorf("mark the VPS always-on before changing dry-run mode")
+		}
+		m.AlwaysOnDryRun, m.AlwaysOnAttempts, m.AlwaysOnLastAttempt = dry, 0, time.Time{}
+		if dry {
+			addEvent(s, m.Name, "Always-on", "DRY RUN ENABLED · NO RESUME REQUESTS WILL BE SENT", time.Now().UTC())
+		} else {
+			addEvent(s, m.Name, "Always-on", "DRY RUN DISABLED · LIVE RESUME ACTIVE", time.Now().UTC())
+		}
+		return nil
+	})
+}
+
+// alwaysOnDueLocked decides which always-on machines may receive one resume
+// request now. Caller holds e.mu. It records the attempt and enforces the
+// safeguards: provider cooldown, settle delay, spacing and an attempt cap.
+func (e *Engine) alwaysOnDueLocked(now time.Time) []string {
+	if e.st.AutomationPaused {
+		return nil
+	}
+	anyDry := false
+	for _, m := range e.st.Machines {
+		anyDry = anyDry || (m.AlwaysOn && m.AlwaysOnDryRun)
+	}
+	if !e.liveWritesEnabled && !anyDry {
+		return nil
+	}
+	var due []string
+	_ = e.change(func(s *State) error {
+		for i := range s.Machines {
+			m := &s.Machines[i]
+			if !m.AlwaysOn || m.Demo || m.Uncertain {
+				continue
+			}
+			if m.State == "RUNNING" {
+				m.AlwaysOnAttempts = 0
+				continue
+			}
+			if m.State != "PAUSED" || m.CooldownUntil.After(now) || e.machineBusy[m.ID] || pendingForMachine(*s, m.ID) {
+				continue
+			}
+			if ai := accountIndex(s, m.Account); ai < 0 || !s.Accounts[ai].Enabled || s.Accounts[ai].RateLimitedUntil.After(now) || e.keys[m.Account] == "" {
+				continue
+			}
+			if !m.LastPausedAt.IsZero() && now.Sub(m.LastPausedAt) < AlwaysOnSettle {
+				continue
+			}
+			if m.AlwaysOnDryRun {
+				// Log once per pause; never counts toward the cap and never sends anything.
+				if !m.AlwaysOnLastAttempt.IsZero() && (m.LastPausedAt.IsZero() || !m.AlwaysOnLastAttempt.Before(m.LastPausedAt)) {
+					continue
+				}
+				m.AlwaysOnLastAttempt = now.UTC()
+				addEvent(s, m.Name, "Always-on", "DRY RUN · PROVIDER COOLDOWN CLEAR · WOULD SEND RESUME NOW (NOTHING SENT)", now)
+				continue
+			}
+			if !e.liveWritesEnabled {
+				continue
+			}
+			if now.Sub(m.AlwaysOnLastAttempt) < AlwaysOnMinGap {
+				continue
+			}
+			if m.AlwaysOnAttempts >= AlwaysOnMaxAttempts {
+				m.AlwaysOn = false
+				addEvent(s, m.Name, "Always-on", "DISABLED · RESUME DID NOT PRODUCE A RUNNING MACHINE AFTER "+fmt.Sprint(AlwaysOnMaxAttempts)+" ATTEMPTS", now)
+				continue
+			}
+			m.AlwaysOnAttempts++
+			m.AlwaysOnLastAttempt = now.UTC()
+			addEvent(s, m.Name, "Always-on", fmt.Sprintf("PROVIDER COOLDOWN CLEAR · RESUME ATTEMPT %d/%d", m.AlwaysOnAttempts, AlwaysOnMaxAttempts), now)
+			due = append(due, m.ID)
+		}
+		return nil
+	})
+	return due
 }
 
 // PendingSSHReconnects returns one-shot SSH launch requests made ready by the
@@ -1804,6 +2210,148 @@ func (e *Engine) sshCredential(mid string) (Machine, string, error) {
 		return Machine{}, "", fmt.Errorf("workspace API rate limit remains active until %s", e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST"))
 	}
 	return m, key, nil
+}
+
+// SetDesktopDimensions persists the user's preferred provider desktop size
+// with the machine record so it survives application restarts and migration.
+func (e *Engine) SetDesktopDimensions(mid string, width, height int) error {
+	if width < DesktopMinWidth || width > DesktopMaxWidth || height < DesktopMinHeight || height > DesktopMaxHeight {
+		return fmt.Errorf("desktop dimensions must be between %d×%d and %d×%d pixels", DesktopMinWidth, DesktopMinHeight, DesktopMaxWidth, DesktopMaxHeight)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return fmt.Errorf("VPS not found")
+		}
+		if s.Machines[idx].Demo {
+			return fmt.Errorf("desktop dimensions are available only for real InstaBox machines")
+		}
+		s.Machines[idx].DesktopWidth, s.Machines[idx].DesktopHeight = width, height
+		return nil
+	})
+}
+
+func (e *Engine) desktopCredential(mid string) (Machine, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	idx := machineIndex(&e.st, mid)
+	if idx < 0 {
+		return Machine{}, "", fmt.Errorf("VPS not found")
+	}
+	m := e.st.Machines[idx]
+	if m.Demo {
+		return Machine{}, "", fmt.Errorf("remote desktop is available only for real InstaBox machines")
+	}
+	ai := accountIndex(&e.st, m.Account)
+	if ai < 0 {
+		return Machine{}, "", fmt.Errorf("VPS account was not found")
+	}
+	key := e.keys[m.Account]
+	if key == "" {
+		return Machine{}, "", fmt.Errorf("reconnect the owning InstaBox workspace before opening its remote desktop")
+	}
+	if !e.st.Accounts[ai].Enabled {
+		return Machine{}, "", fmt.Errorf("the VPS account is disabled")
+	}
+	if e.st.Accounts[ai].RateLimitedUntil.After(time.Now().UTC()) {
+		return Machine{}, "", fmt.Errorf("workspace API rate limit remains active until %s", e.st.Accounts[ai].RateLimitedUntil.Local().Format("15:04:05 MST"))
+	}
+	return m, key, nil
+}
+
+// StartRemoteDesktop starts the provider-managed desktop at the requested
+// dimensions and creates an interactive, short-lived stream URL. It never
+// wakes, resumes or changes the lifecycle state of the VPS.
+func (e *Engine) StartRemoteDesktop(mid string, width, height int) (RemoteDesktopSession, error) {
+	m, key, err := e.desktopCredential(mid)
+	if err != nil {
+		return RemoteDesktopSession{}, err
+	}
+	if !strings.EqualFold(m.State, "RUNNING") || m.Uncertain {
+		return RemoteDesktopSession{}, fmt.Errorf("remote desktop requires a verified RUNNING VPS; current state is %s", m.State)
+	}
+	if m.CooldownUntil.After(time.Now().UTC()) {
+		return RemoteDesktopSession{}, fmt.Errorf("provider cooldown remains active until %s", m.CooldownUntil.Local().Format("15:04:05 MST"))
+	}
+	status, err := e.api.StartDesktop(key, m.ProviderID, width, height)
+	if err != nil {
+		e.recordAccountAPIError(m.Account, err)
+		return RemoteDesktopSession{}, err
+	}
+	// The provider's desktop.start call is intentionally idempotent and leaves
+	// an already-running desktop at its existing size. Apply the requested size
+	// to the live Xvnc display on every open, then verify the actual framebuffer
+	// before opening the viewer (this is also a no-op when it already matches).
+	resized, resizeErr := e.api.ResizeDesktop(key, m.ProviderID, width, height)
+	if resized.Reported {
+		status.Width, status.Height, status.Reported = resized.Width, resized.Height, true
+	}
+	if resizeErr != nil {
+		status.ResizeError = resizeErr.Error()
+	} else {
+		status.Width, status.Height, status.Reported = resized.Width, resized.Height, true
+		status.ResizeApplied = true
+	}
+	stream, err := e.api.CreateDesktopStream(key, m.ProviderID, false, DesktopStreamTTLSeconds)
+	if err != nil {
+		e.recordAccountAPIError(m.Account, err)
+		return RemoteDesktopSession{}, err
+	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		detail := fmt.Sprintf("INTERACTIVE DESKTOP LINK CREATED · requested %d×%d", width, height)
+		if status.Reported {
+			detail += fmt.Sprintf(" · actual display %d×%d", status.Width, status.Height)
+		}
+		if status.ResizeError != "" {
+			detail += " · DISPLAY RESIZE FAILED: " + status.ResizeError
+		}
+		detail += " · expires " + stream.ExpiresAt.UTC().Format(time.RFC3339)
+		addEvent(s, m.Name, "Remote desktop", detail, time.Now().UTC())
+		return nil
+	})
+	e.mu.Unlock()
+	return RemoteDesktopSession{Stream: stream, Status: status, RequestedWidth: width, RequestedHeight: height}, nil
+}
+
+// RefreshRemoteDesktopStream obtains a replacement 24-hour interactive link.
+// It is called by the local viewer before its current bearer URL expires.
+func (e *Engine) RefreshRemoteDesktopStream(mid string) (DesktopStream, error) {
+	m, key, err := e.desktopCredential(mid)
+	if err != nil {
+		return DesktopStream{}, err
+	}
+	if !strings.EqualFold(m.State, "RUNNING") || m.Uncertain {
+		return DesktopStream{}, fmt.Errorf("cannot renew remote-control access while the VPS is not verified RUNNING")
+	}
+	stream, err := e.api.CreateDesktopStream(key, m.ProviderID, false, DesktopStreamTTLSeconds)
+	if err != nil {
+		e.recordAccountAPIError(m.Account, err)
+		return DesktopStream{}, err
+	}
+	return stream, nil
+}
+
+// RevokeRemoteDesktopStreams revokes all provider-issued remote desktop links
+// for this VPS. It does not stop the desktop process or change VPS lifecycle state.
+func (e *Engine) RevokeRemoteDesktopStreams(mid string) error {
+	m, key, err := e.desktopCredential(mid)
+	if err != nil {
+		return err
+	}
+	if err := e.api.RevokeDesktopStreams(key, m.ProviderID); err != nil {
+		e.recordAccountAPIError(m.Account, err)
+		return err
+	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		addEvent(s, m.Name, "Remote desktop", "ALL REMOTE DESKTOP SHARING LINKS REVOKED", time.Now().UTC())
+		return nil
+	})
+	e.mu.Unlock()
+	return nil
 }
 
 func accountSSHKeyPath(accountID string) (string, error) {
@@ -2027,6 +2575,7 @@ func (e *Engine) GenerateSSHConfig(mid, alias, configPath string) error {
 		m.SSHHost, m.SSHUsername, m.SSHPort = conn.Host, conn.Username, conn.Port
 		m.SSHCertificateExpiresAt = conn.ExpiresAt
 		m.SSHCertificateExpiryNotifiedAt = time.Time{}
+		m.SSHAutoOff = false
 		addEvent(s, m.Name, "SSH configuration", "SUCCESS · direct API certificate issued and OpenSSH alias updated", time.Now().UTC())
 		return nil
 	})
@@ -2037,6 +2586,41 @@ func (e *Engine) GenerateSSHConfig(mid, alias, configPath string) error {
 // RefreshSSHCertificate renews the provider-issued certificate for the same
 // account-scoped public key and updates gateway trust if the provider rotated it.
 func (e *Engine) RefreshSSHCertificate(mid string) error {
+	e.mu.Lock()
+	if e.sshRefreshBusy[mid] {
+		e.mu.Unlock()
+		return fmt.Errorf("SSH certificate refresh is already running for this VPS")
+	}
+	e.sshRefreshBusy[mid] = true
+	e.mu.Unlock()
+	err := e.refreshSSHCertificateInternal(mid)
+	now := time.Now().UTC()
+	e.mu.Lock()
+	delete(e.sshRefreshBusy, mid)
+	if err != nil {
+		e.sshRefreshRetryAt[mid] = sshRefreshRetryTime(err, now)
+	} else {
+		delete(e.sshRefreshRetryAt, mid)
+	}
+	e.mu.Unlock()
+	return err
+}
+
+func sshRefreshRetryTime(err error, now time.Time) time.Time {
+	retryAt := now.Add(SSHCertificateAutoRenewRetry)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.RetryAfter > 0 {
+			retryAt = now.Add(apiErr.RetryAfter)
+		}
+		if apiErr.CooldownUntil.After(retryAt) {
+			retryAt = apiErr.CooldownUntil
+		}
+	}
+	return retryAt
+}
+
+func (e *Engine) refreshSSHCertificateInternal(mid string) error {
 	m, key, err := e.sshCredential(mid)
 	if err != nil {
 		return err
@@ -2117,23 +2701,174 @@ func (e *Engine) refreshSSHCertificateAfterResume(mid string) {
 		e.mu.Unlock()
 		return
 	}
-	e.sshRefreshBusy[mid] = true
 	name := e.st.Machines[i].Name
 	e.mu.Unlock()
 	err := e.RefreshSSHCertificate(mid)
 	now := time.Now().UTC()
 	e.mu.Lock()
-	delete(e.sshRefreshBusy, mid)
 	_ = e.change(func(s *State) error {
 		idx := machineIndex(s, mid)
 		if idx < 0 {
 			return nil
 		}
-		result := "SUCCESS · SSH certificate refreshed automatically after resume"
+		result := "SUCCESS · SSH certificate refreshed automatically after resume; alias preserved"
 		if err != nil {
 			result = "FAILED · automatic SSH certificate refresh after resume: " + err.Error()
 		}
 		addEvent(s, name, "SSH certificate refresh", result, now)
+		return nil
+	})
+	e.mu.Unlock()
+}
+
+// PrepareSSHAliasOffline writes the OpenSSH alias and host trust for a machine
+// without contacting the provider, so it works for paused machines. The gateway
+// address and port come from a machine that already has an alias, the user name
+// is the provider machine ID, and the certificate is requested later, once the
+// machine is running.
+func (e *Engine) PrepareSSHAliasOffline(mid, alias string) error {
+	if err := sshconfig.ValidateAlias(alias); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	idx := machineIndex(&e.st, mid)
+	if idx < 0 {
+		e.mu.Unlock()
+		return fmt.Errorf("VPS not found")
+	}
+	m := e.st.Machines[idx]
+	var tmpl Machine
+	var principals []string
+	var hostKey string
+	for _, c := range e.st.Machines {
+		if !c.Demo && c.ID != mid && c.SSHAlias != "" && c.SSHHost != "" && c.SSHPort > 0 && c.SSHKnownHostsPath != "" {
+			if pr, key, err := sshconfig.ReadHostCA(c.SSHKnownHostsPath, c.SSHAlias); err == nil {
+				tmpl, principals, hostKey = c, pr, key
+				break
+			}
+		}
+	}
+	e.mu.Unlock()
+	if m.Demo || m.ProviderID == "" {
+		return fmt.Errorf("SSH aliases are available only for real InstaBox machines")
+	}
+	if tmpl.ID == "" {
+		return fmt.Errorf("no machine has a configured gateway yet; the alias is created when a machine first runs")
+	}
+	privatePath, _, err := ensureSSHKeyPair(m.Account)
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	configPath := filepath.Join(home, ".ssh", "config")
+	knownHosts := tmpl.SSHKnownHostsPath
+	certPath := privatePath + "-cert.pub"
+	block, err := sshconfig.HostBlockFromConnection(alias, tmpl.SSHHost, tmpl.SSHPort, m.ProviderID, privatePath, certPath)
+	if err != nil {
+		return err
+	}
+	if err = sshconfig.UpsertHostCA(knownHosts, alias, principals, hostKey); err != nil {
+		return err
+	}
+	if err = e.SetSSHAlias(mid, alias); err != nil {
+		_ = sshconfig.RemoveHostCA(knownHosts, alias)
+		return err
+	}
+	if err = sshconfig.UpsertManaged(configPath, alias, block); err != nil {
+		_ = e.SetSSHAlias(mid, "")
+		_ = sshconfig.RemoveHostCA(knownHosts, alias)
+		return err
+	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		if i := machineIndex(s, mid); i >= 0 {
+			x := &s.Machines[i]
+			x.SSHPrivateKeyPath, x.SSHCertificatePath, x.SSHKnownHostsPath = privatePath, certPath, knownHosts
+			x.SSHHost, x.SSHUsername, x.SSHPort = tmpl.SSHHost, m.ProviderID, tmpl.SSHPort
+			x.SSHAutoOff = false
+			addEvent(s, x.Name, "SSH configuration", "SUCCESS · alias prepared locally with no provider request; its certificate is issued automatically once the machine is running", time.Now().UTC())
+		}
+		return nil
+	})
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) autoPrepareSSHAlias(mid, alias string) {
+	defer e.wg.Done()
+	err := e.PrepareSSHAliasOffline(mid, alias)
+	now := time.Now().UTC()
+	e.mu.Lock()
+	delete(e.sshRefreshBusy, mid)
+	if err != nil {
+		e.sshRefreshRetryAt[mid] = now.Add(time.Hour)
+		_ = e.change(func(s *State) error {
+			if i := machineIndex(s, mid); i >= 0 {
+				addEvent(s, s.Machines[i].Name, "SSH alias auto-setup", "FAILED · retry in 1 hour · "+err.Error(), now)
+			}
+			return nil
+		})
+	}
+	e.mu.Unlock()
+}
+
+// autoProvisionSSHAlias creates the OpenSSH alias (named after the machine) and
+// its certificate without any user action. Failures are retried later.
+// autoSSHRetryTime backs off for an hour when the machine is not running, so a
+// provider that refuses certificates for paused machines is not hammered.
+// The caller holds e.mu.
+func (e *Engine) autoSSHRetryTime(mid string, err error, now time.Time) time.Time {
+	at := sshRefreshRetryTime(err, now)
+	if i := machineIndex(&e.st, mid); i >= 0 && !strings.EqualFold(e.st.Machines[i].State, "RUNNING") {
+		if slow := now.Add(time.Hour); slow.After(at) {
+			at = slow
+		}
+	}
+	return at
+}
+
+func (e *Engine) autoProvisionSSHAlias(mid, alias string) {
+	defer e.wg.Done()
+	err := e.GenerateSSHConfig(mid, alias, "")
+	now := time.Now().UTC()
+	e.mu.Lock()
+	delete(e.sshRefreshBusy, mid)
+	if err != nil {
+		e.sshRefreshRetryAt[mid] = e.autoSSHRetryTime(mid, err, now)
+		_ = e.change(func(s *State) error {
+			if idx := machineIndex(s, mid); idx >= 0 {
+				addEvent(s, s.Machines[idx].Name, "SSH alias auto-setup", "FAILED · retry scheduled · "+err.Error(), now)
+			}
+			return nil
+		})
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) autoRefreshSSHCertificate(mid string) {
+	defer e.wg.Done()
+	err := e.refreshSSHCertificateInternal(mid)
+	now := time.Now().UTC()
+	e.mu.Lock()
+	delete(e.sshRefreshBusy, mid)
+	if err != nil {
+		e.sshRefreshRetryAt[mid] = e.autoSSHRetryTime(mid, err, now)
+	} else {
+		delete(e.sshRefreshRetryAt, mid)
+	}
+	_ = e.change(func(s *State) error {
+		idx := machineIndex(s, mid)
+		if idx < 0 {
+			return nil
+		}
+		if err != nil {
+			addEvent(s, s.Machines[idx].Name, "SSH certificate auto-renewal", "FAILED · retry scheduled · "+err.Error(), now)
+		} else {
+			addEvent(s, s.Machines[idx].Name, "SSH certificate auto-renewal", "SUCCESS · renewed before expiry · existing SSH alias preserved", now)
+		}
 		return nil
 	})
 	e.mu.Unlock()
@@ -2157,6 +2892,14 @@ func (e *Engine) RemoveSSHConfig(mid, configPath string) error {
 	if err := e.SetSSHAlias(mid, ""); err != nil {
 		return err
 	}
+	e.mu.Lock()
+	_ = e.change(func(s *State) error {
+		if i := machineIndex(s, mid); i >= 0 {
+			s.Machines[i].SSHAutoOff = true // user removed it; do not recreate automatically
+		}
+		return nil
+	})
+	e.mu.Unlock()
 	if err := sshconfig.RemoveManaged(configPath, alias); err != nil {
 		_ = e.SetSSHAlias(mid, alias)
 		return err
@@ -2223,6 +2966,12 @@ func (e *Engine) FetchUsage(accountID string) (json.RawMessage, error) {
 // FetchMetrics uses the selected machine's owning workspace credential. It
 // performs a read-only provider metrics request and never wakes paused machines.
 func (e *Engine) FetchMetrics(mid string, since time.Time) (json.RawMessage, error) {
+	return e.FetchMetricsContext(context.Background(), mid, since)
+}
+
+// FetchMetricsContext supports cancellation when the user leaves the visible
+// Metrics monitor. It remains a read-only request and never wakes a paused VPS.
+func (e *Engine) FetchMetricsContext(ctx context.Context, mid string, since time.Time) (json.RawMessage, error) {
 	e.mu.Lock()
 	idx := machineIndex(&e.st, mid)
 	if idx < 0 {
@@ -2245,7 +2994,7 @@ func (e *Engine) FetchMetrics(mid string, since time.Time) (json.RawMessage, err
 	if key == "" {
 		return nil, fmt.Errorf("reconnect the VPS account before requesting metrics")
 	}
-	return e.api.Metrics(key, providerID, since)
+	return e.api.MetricsContext(ctx, key, providerID, since)
 }
 
 func (e *Engine) SetLight(v bool) error {
@@ -2603,13 +3352,7 @@ func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
 		ObserveRemote(m, r, now)
 		m.Health = "Connected"
 	}
-	for i := range s.Machines {
-		m := &s.Machines[i]
-		if m.Account == aid && !m.Demo && !seen[m.ID] {
-			m.Uncertain = true
-			m.Health = "Not present in latest complete inventory"
-		}
-	}
+	pruneMachines(s, aid, seen, now)
 	if i := accountIndex(s, aid); i >= 0 {
 		s.Accounts[i].Health = "Connected"
 		s.Accounts[i].LastSync = now
@@ -2619,6 +3362,59 @@ func applyInventory(s *State, aid string, ms []RemoteMachine, now time.Time) {
 		s.Accounts[i].Next = now.Add(time.Duration(s.Poll) * time.Second)
 	}
 }
+
+// pruneMachines makes the machine list match what actually exists. After a
+// successful inventory sync for account aid it drops machines that the provider
+// no longer reports for that account, and machines that belong to an account
+// that has been removed. A machine with an unfinished operation is kept (marked
+// uncertain) so the operation can still be reconciled. Demo machines are never
+// touched. Schedules for dropped machines are removed with them.
+func pruneMachines(s *State, aid string, seen map[string]bool, now time.Time) {
+	dropped := map[string]bool{}
+	kept := s.Machines[:0:0]
+	for _, m := range s.Machines {
+		gone := !m.Demo && ((m.Account == aid && !seen[m.ID]) || accountIndex(s, m.Account) < 0)
+		if !gone {
+			kept = append(kept, m)
+			continue
+		}
+		if pendingForMachine(*s, m.ID) {
+			m.Uncertain = true
+			m.Health = "Not present in latest complete inventory"
+			kept = append(kept, m)
+			continue
+		}
+		dropped[m.ID] = true
+		reason := "REMOVED · NO LONGER IN PROVIDER INVENTORY"
+		if accountIndex(s, m.Account) < 0 {
+			reason = "REMOVED · WORKSPACE NO LONGER CONNECTED"
+		}
+		addEvent(s, m.Name, "Inventory sync", reason, now)
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	s.Machines = kept
+	tasks := s.Tasks[:0:0]
+	for _, t := range s.Tasks {
+		if !t.Demo && dropped[t.Machine] {
+			continue
+		}
+		tasks = append(tasks, t)
+	}
+	s.Tasks = tasks
+}
+
+// ClearEvents deletes the whole activity log from the database.
+func (e *Engine) ClearEvents() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.change(func(s *State) error {
+		s.Events = nil
+		return nil
+	})
+}
+
 func (e *Engine) poll(aid, key string) {
 	defer e.wg.Done()
 	e.mu.Lock()
@@ -2717,13 +3513,14 @@ func (e *Engine) poll(aid, key string) {
 }
 
 func (e *Engine) Tick(now time.Time) {
-	type scheduledAction struct{ machineID, action string }
+	type scheduledAction struct{ taskID, machineID, action string }
 	var dueLive []scheduledAction
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
+	alwaysOnDue := e.alwaysOnDueLocked(now)
 	due := false
 	for _, m := range e.st.Machines {
 		if m.Demo && now.Sub(m.Seen) >= time.Duration(e.st.Poll)*time.Second {
@@ -2748,7 +3545,7 @@ func (e *Engine) Tick(now time.Time) {
 	}
 	if !e.st.AutomationPaused {
 		for _, t := range e.st.Tasks {
-			if t.Enabled && !now.Before(t.At) {
+			if t.Enabled && !t.Paused && !t.Dispatching && !now.Before(t.At) {
 				due = true
 			}
 		}
@@ -2791,7 +3588,7 @@ func (e *Engine) Tick(now time.Time) {
 			}
 			for i := range s.Tasks {
 				t := &s.Tasks[i]
-				if !t.Enabled || now.Before(t.At) || s.AutomationPaused {
+				if !t.Enabled || t.Paused || t.Dispatching || now.Before(t.At) || s.AutomationPaused {
 					continue
 				}
 				dueAt := t.At
@@ -2799,35 +3596,56 @@ func (e *Engine) Tick(now time.Time) {
 					next, nextErr := NextScheduledOccurrence(now, t.Recurrence, t.TimeZone, t.LocalTime, t.Weekdays)
 					if nextErr != nil {
 						t.Enabled = false
-						addEvent(s, t.Machine, t.Action, "DISABLED · NEXT RUN COULD NOT BE RESOLVED: "+nextErr.Error(), now)
+						t.LastAttemptAt, t.LastResult, t.LastError = now.UTC(), "FAILED · INVALID NEXT RUN", nextErr.Error()
+						addTaskEvent(s, t.ID, t.Machine, t.Action, t.LastResult+" · "+nextErr.Error(), now)
 						continue
 					}
 					t.At = next
-					t.Runs++
-					t.LastRunAt = dueAt
-				} else {
-					t.Enabled = false
 				}
 				if now.Sub(dueAt) > 30*time.Second {
-					addEvent(s, t.Machine, t.Action, "MISSED · SKIPPED · NEXT RUN "+t.At.Local().Format("2006-01-02 15:04"), now)
+					if t.Recurrence == "" || strings.EqualFold(t.Recurrence, "ONCE") {
+						t.Enabled = false
+					}
+					t.MissedRuns++
+					t.LastAttemptAt, t.LastResult, t.LastError = now.UTC(), "MISSED · SKIPPED", "The application was not available within the 30-second dispatch grace period. No catch-up action was sent."
+					addTaskEvent(s, t.ID, t.Machine, t.Action, t.LastResult+" · NEXT RUN "+t.At.Local().Format("2006-01-02 15:04"), now)
 					continue
 				}
 				m, ok := Find(*s, t.Machine)
 				if !ok {
-					addEvent(s, t.Machine, t.Action, "FAILED · MACHINE NOT FOUND", now)
+					if t.Recurrence == "" || strings.EqualFold(t.Recurrence, "ONCE") {
+						t.Enabled = false
+					}
+					t.LastAttemptAt, t.LastResult, t.LastError = now.UTC(), "FAILED · MACHINE NOT FOUND", "The scheduled VPS is no longer present in the provider inventory."
+					addTaskEvent(s, t.ID, t.Machine, t.Action, t.LastResult, now)
 					continue
 				}
 				if !m.Demo && !e.liveWritesEnabled {
-					addEvent(s, t.Machine, t.Action, "SKIPPED · LIVE WRITES WERE NOT ENABLED FOR THIS SESSION", now)
+					if t.Recurrence == "" || strings.EqualFold(t.Recurrence, "ONCE") {
+						t.Enabled = false
+					}
+					t.LastAttemptAt, t.LastResult, t.LastError = now.UTC(), "SKIPPED · LIVE WRITES WERE NOT ENABLED FOR THIS SESSION", "Live lifecycle writes were not authorized for this session. No request was sent."
+					addTaskEvent(s, t.ID, m.Name, t.Action, t.LastResult, now)
 					continue
 				}
 				if m.Demo {
-					if err := act(s, t.Machine, t.Action, now); err != nil {
-						addEvent(s, m.Name, t.Action, "FAILED · "+err.Error(), now)
+					err := act(s, t.Machine, t.Action, now)
+					t.Runs++
+					t.LastAttemptAt, t.LastRunAt = now.UTC(), now.UTC()
+					if t.Recurrence == "" || strings.EqualFold(t.Recurrence, "ONCE") {
+						t.Enabled = false
+					}
+					if err != nil {
+						t.LastResult, t.LastError = "FAILED", err.Error()
+						addTaskEvent(s, t.ID, m.Name, t.Action, "FAILED · "+err.Error(), now)
+					} else {
+						t.LastResult, t.LastError = "SUCCEEDED", ""
+						addTaskEvent(s, t.ID, m.Name, t.Action, "SUCCEEDED · DEMO VERIFIED", now)
 					}
 				} else {
-					dueLive = append(dueLive, scheduledAction{machineID: t.Machine, action: t.Action})
-					addEvent(s, m.Name, t.Action, "SCHEDULE DUE · QUEUEING", now)
+					t.Dispatching = true
+					dueLive = append(dueLive, scheduledAction{taskID: t.ID, machineID: t.Machine, action: t.Action})
+					addTaskEvent(s, t.ID, m.Name, t.Action, "SCHEDULE DUE · DISPATCH VALIDATION PENDING", now)
 				}
 			}
 			return nil
@@ -2873,12 +3691,151 @@ func (e *Engine) Tick(now time.Time) {
 			go e.poll(a.ID, e.keys[a.ID])
 		}
 	}
+	// Keep existing OpenSSH aliases usable by renewing their provider-issued
+	// certificates shortly before expiry. This is credential-only: it never
+	// starts, resumes, pauses or otherwise changes VPS lifecycle state.
+	var autoSSHRefresh []string
+	type provision struct{ mid, alias string }
+	var autoProvision []provision
+	taken := map[string]bool{}
+	for _, m := range e.st.Machines {
+		if m.SSHAlias != "" {
+			taken[strings.ToLower(m.SSHAlias)] = true
+		}
+	}
+	// Paused machines cannot be given a certificate by the provider, but their
+	// local alias needs nothing from it: prepare the alias now, without any
+	// provider request, and let the certificate follow once the machine runs.
+	var autoPrepare, repairs []provision
+	if !e.caRepairDone {
+		// Once per run: an alias whose gateway host trust is missing from
+		// known_hosts (for example after an interrupted write) is rewritten.
+		e.caRepairDone = true
+		for _, m := range e.st.Machines {
+			if m.Demo || m.SSHAlias == "" || m.SSHKnownHostsPath == "" || e.noAutoAlias {
+				continue
+			}
+			if _, _, err := sshconfig.ReadHostCA(m.SSHKnownHostsPath, m.SSHAlias); err != nil {
+				repairs = append(repairs, provision{m.ID, m.SSHAlias})
+			}
+		}
+	}
+	for _, m := range e.st.Machines {
+		if m.Demo || m.SSHAlias != "" || m.SSHAutoOff || e.noAutoAlias || m.Uncertain || m.ProviderID == "" ||
+			strings.EqualFold(m.State, "RUNNING") || e.sshRefreshBusy[m.ID] || e.sshRefreshRetryAt[m.ID].After(now) {
+			continue
+		}
+		if ai := accountIndex(&e.st, m.Account); ai < 0 || !e.st.Accounts[ai].Enabled {
+			continue
+		}
+		alias := sshconfig.SuggestAlias(m.Name)
+		base := alias
+		for n := 2; taken[strings.ToLower(alias)]; n++ {
+			alias = fmt.Sprintf("%s-%d", strings.TrimRight(base[:min(len(base), 58)], "-._"), n)
+		}
+		taken[strings.ToLower(alias)] = true
+		e.sshRefreshBusy[m.ID] = true
+		e.wg.Add(1)
+		autoPrepare = append(autoPrepare, provision{m.ID, alias})
+	}
+	for _, m := range e.st.Machines {
+		needsAlias := !m.Demo && m.SSHAlias == "" && !m.SSHAutoOff && !e.noAutoAlias
+		if m.Demo || (!needsAlias && (m.SSHAlias == "" || m.SSHPrivateKeyPath == "")) ||
+			!strings.EqualFold(m.State, "RUNNING") || m.Uncertain || m.Seen.IsZero() || now.Sub(m.Seen) > 45*time.Second ||
+			m.CooldownUntil.After(now) || e.sshRefreshBusy[m.ID] || e.sshRefreshRetryAt[m.ID].After(now) {
+			continue
+		}
+		ai := accountIndex(&e.st, m.Account)
+		if ai < 0 || !e.st.Accounts[ai].Enabled || e.st.Accounts[ai].RateLimitedUntil.After(now) || e.keys[m.Account] == "" {
+			continue
+		}
+		if needsAlias {
+			// Create the alias from the machine name, e.g. ssh my-machine.
+			alias := sshconfig.SuggestAlias(m.Name)
+			base := alias
+			for n := 2; taken[strings.ToLower(alias)]; n++ {
+				alias = fmt.Sprintf("%s-%d", strings.TrimRight(base[:min(len(base), 58)], "-._"), n)
+			}
+			taken[strings.ToLower(alias)] = true
+			e.sshRefreshBusy[m.ID] = true
+			e.wg.Add(1)
+			autoProvision = append(autoProvision, provision{m.ID, alias})
+			continue
+		}
+		if !m.SSHCertificateExpiresAt.IsZero() && m.SSHCertificateExpiresAt.After(now.Add(SSHCertificateAutoRenewWindow)) {
+			continue
+		}
+		e.sshRefreshBusy[m.ID] = true
+		e.wg.Add(1)
+		autoSSHRefresh = append(autoSSHRefresh, m.ID)
+	}
+	// Look up where each running machine is, at most once a day, over its own
+	// SSH alias. Paused machines are never contacted.
+	var autoLocate []string
+	for _, m := range e.st.Machines {
+		if m.Demo || m.SSHAlias == "" || m.SSHPrivateKeyPath == "" || !strings.EqualFold(m.State, "RUNNING") ||
+			m.Uncertain || m.Seen.IsZero() || now.Sub(m.Seen) > 45*time.Second ||
+			m.SSHCertificateExpiresAt.IsZero() || !m.SSHCertificateExpiresAt.After(now.Add(5*time.Minute)) ||
+			(!m.LocationAt.IsZero() && now.Sub(m.LocationAt) < locationRefresh) ||
+			e.locBusy[m.ID] || e.locRetryAt[m.ID].After(now) || e.sshRefreshBusy[m.ID] || e.noAutoAlias {
+			continue
+		}
+		e.locBusy[m.ID] = true
+		e.wg.Add(1)
+		autoLocate = append(autoLocate, m.ID)
+	}
 	e.mu.Unlock()
-	for _, scheduled := range dueLive {
-		if err := e.QueueAction(scheduled.machineID, scheduled.action); err != nil {
+	for _, mid := range autoLocate {
+		go e.refreshLocation(mid)
+	}
+	for _, pr := range autoProvision {
+		go e.autoProvisionSSHAlias(pr.mid, pr.alias)
+	}
+	for _, pr := range autoPrepare {
+		go e.autoPrepareSSHAlias(pr.mid, pr.alias)
+	}
+	if len(repairs) > 0 {
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			for _, pr := range repairs {
+				_ = e.PrepareSSHAliasOffline(pr.mid, pr.alias) // best effort, silent
+			}
+		}()
+	}
+	for _, mid := range autoSSHRefresh {
+		go e.autoRefreshSSHCertificate(mid)
+	}
+	for _, mid := range alwaysOnDue {
+		if err := e.queueAction(mid, "Resume", ""); err != nil {
 			e.mu.Lock()
 			_ = e.change(func(s *State) error {
-				addEvent(s, scheduled.machineID, scheduled.action, "SCHEDULE FAILED · "+err.Error(), time.Now().UTC())
+				if i := machineIndex(s, mid); i >= 0 {
+					addEvent(s, s.Machines[i].Name, "Always-on", "RESUME NOT SUBMITTED · "+err.Error(), time.Now().UTC())
+				}
+				return nil
+			})
+			e.mu.Unlock()
+		}
+	}
+	for _, scheduled := range dueLive {
+		if err := e.queueScheduledAction(scheduled.taskID, scheduled.machineID, scheduled.action); err != nil {
+			e.mu.Lock()
+			_ = e.change(func(s *State) error {
+				for ti := range s.Tasks {
+					task := &s.Tasks[ti]
+					if task.ID != scheduled.taskID {
+						continue
+					}
+					task.Dispatching = false
+					if task.Recurrence == "" || strings.EqualFold(task.Recurrence, "ONCE") {
+						task.Enabled = false
+					}
+					task.LastAttemptAt = time.Now().UTC()
+					task.LastResult, task.LastError = "NOT SUBMITTED", err.Error()
+					addTaskEvent(s, task.ID, scheduled.machineID, scheduled.action, "NOT SUBMITTED · "+err.Error(), task.LastAttemptAt)
+					break
+				}
 				return nil
 			})
 			e.mu.Unlock()
@@ -3216,6 +4173,7 @@ func (e *Engine) RestorePortableSnapshot(in PortableSnapshot) error {
 		// A previous one-shot auto-connect arm is session intent, not a durable
 		// migration setting. Require the user to arm it again after restore.
 		m.AutoReconnectSSH = false
+		m.AlwaysOn, m.AlwaysOnDryRun, m.AlwaysOnAttempts, m.AlwaysOnLastAttempt = false, false, 0, time.Time{}
 		m.SSHCertificateExpiresAt = time.Time{} // certificates are short-lived and never migrated
 		m.SSHCertificateExpiryNotifiedAt = time.Time{}
 		m.SSHKnownHostsPath = filepath.Join(sshDir, "known_hosts")
@@ -3335,6 +4293,21 @@ func (e *Engine) Backup(path string) error {
 		return fmt.Errorf("database backup is not supported by this store")
 	}
 	return bs.Backup(path)
+}
+
+// VerifyBackup performs a read-only integrity and application-payload check on a
+// database snapshot. It never restores or mutates the active application state.
+func (e *Engine) VerifyBackup(path string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return fmt.Errorf("application is closing")
+	}
+	verifier, ok := e.store.(interface{ VerifyBackup(string) error })
+	if !ok {
+		return fmt.Errorf("database backup verification is not supported by this store")
+	}
+	return verifier.VerifyBackup(path)
 }
 
 // Export writes a consistent snapshot, extending open running intervals with the in-process monotonic clock.

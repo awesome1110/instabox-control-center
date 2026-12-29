@@ -197,6 +197,119 @@ func (s *Store) Backup(path string) error {
 	return nil
 }
 
+// VerifyBackup runs SQLite quick_check and validates the serialized application
+// state without restoring or changing the active database.
+func (s *Store) VerifyBackup(path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	live, err := filepath.Abs(s.DBPath)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(filepath.Clean(abs), filepath.Clean(live)) {
+		return fmt.Errorf("cannot verify the active database as a backup")
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 100 {
+		return fmt.Errorf("backup is not a regular SQLite database file")
+	}
+	path16, err := syscall.UTF16PtrFromString(abs)
+	if err != nil {
+		return err
+	}
+	var db uintptr
+	openResult, _, _ := s.dll.NewProc("sqlite3_open16").Call(uintptr(unsafe.Pointer(path16)), uintptr(unsafe.Pointer(&db)))
+	runtime.KeepAlive(path16)
+	if openResult != 0 {
+		if db != 0 {
+			s.dll.NewProc("sqlite3_close").Call(db)
+		}
+		return fmt.Errorf("backup database could not be opened (%d)", openResult)
+	}
+	defer s.dll.NewProc("sqlite3_close").Call(db)
+	queryOnly, _ := syscall.BytePtrFromString("PRAGMA query_only=ON")
+	var queryStmt uintptr
+	prep, _, _ := s.dll.NewProc("sqlite3_prepare_v2").Call(db, uintptr(unsafe.Pointer(queryOnly)), ^uintptr(0), uintptr(unsafe.Pointer(&queryStmt)), 0)
+	runtime.KeepAlive(queryOnly)
+	if prep != 0 {
+		return fmt.Errorf("could not enforce read-only backup verification (%d)", prep)
+	}
+	step, _, _ := s.dll.NewProc("sqlite3_step").Call(queryStmt)
+	s.dll.NewProc("sqlite3_finalize").Call(queryStmt)
+	if step != 101 {
+		return fmt.Errorf("could not enable read-only backup verification (%d)", step)
+	}
+
+	quickCheck, _ := syscall.BytePtrFromString("PRAGMA quick_check")
+	var checkStmt uintptr
+	prep, _, _ = s.dll.NewProc("sqlite3_prepare_v2").Call(db, uintptr(unsafe.Pointer(quickCheck)), ^uintptr(0), uintptr(unsafe.Pointer(&checkStmt)), 0)
+	runtime.KeepAlive(quickCheck)
+	if prep != 0 {
+		return fmt.Errorf("SQLite integrity check could not be prepared (%d)", prep)
+	}
+	checkRows := 0
+	for {
+		step, _, _ = s.dll.NewProc("sqlite3_step").Call(checkStmt)
+		if step == 101 { // SQLITE_DONE
+			break
+		}
+		if step != 100 { // SQLITE_ROW
+			s.dll.NewProc("sqlite3_finalize").Call(checkStmt)
+			return fmt.Errorf("SQLite integrity check failed (%d)", step)
+		}
+		textPtr, _, _ := s.dll.NewProc("sqlite3_column_text").Call(checkStmt, 0)
+		textLen, _, _ := s.dll.NewProc("sqlite3_column_bytes").Call(checkStmt, 0)
+		if textPtr == 0 || textLen == 0 || textLen > 4096 {
+			s.dll.NewProc("sqlite3_finalize").Call(checkStmt)
+			return fmt.Errorf("SQLite integrity check returned an invalid result")
+		}
+		value := string(unsafe.Slice((*byte)(unsafe.Pointer(textPtr)), int(textLen)))
+		if !strings.EqualFold(strings.TrimSpace(value), "ok") {
+			s.dll.NewProc("sqlite3_finalize").Call(checkStmt)
+			return fmt.Errorf("SQLite integrity check reported: %s", value)
+		}
+		checkRows++
+	}
+	s.dll.NewProc("sqlite3_finalize").Call(checkStmt)
+	if checkRows == 0 {
+		return fmt.Errorf("SQLite integrity check returned no result")
+	}
+
+	query, _ := syscall.BytePtrFromString("SELECT payload FROM app_state WHERE id=1")
+	var stmt uintptr
+	prep, _, _ = s.dll.NewProc("sqlite3_prepare_v2").Call(db, uintptr(unsafe.Pointer(query)), ^uintptr(0), uintptr(unsafe.Pointer(&stmt)), 0)
+	runtime.KeepAlive(query)
+	if prep != 0 {
+		return fmt.Errorf("backup does not contain a compatible app_state table (%d)", prep)
+	}
+	defer s.dll.NewProc("sqlite3_finalize").Call(stmt)
+	step, _, _ = s.dll.NewProc("sqlite3_step").Call(stmt)
+	if step != 100 {
+		return fmt.Errorf("backup contains no application state payload (%d)", step)
+	}
+	n, _, _ := s.dll.NewProc("sqlite3_column_bytes").Call(stmt, 0)
+	blob, _, _ := s.dll.NewProc("sqlite3_column_blob").Call(stmt, 0)
+	if blob == 0 || n == 0 || n > 256<<20 {
+		return fmt.Errorf("backup state payload is empty or too large")
+	}
+	var state core.State
+	if err := json.Unmarshal(unsafe.Slice((*byte)(unsafe.Pointer(blob)), int(n)), &state); err != nil {
+		return fmt.Errorf("backup state payload is invalid: %w", err)
+	}
+	if state.Poll < 5 || state.Poll > 120 {
+		return fmt.Errorf("backup contains an unsupported polling interval")
+	}
+	if err := core.ValidateProductState(state); err != nil {
+		return fmt.Errorf("backup application state is invalid: %w", err)
+	}
+	return nil
+}
+
 // Restore replaces the active SQLite database from a validated backup and returns its state payload.
 func (s *Store) Restore(path string) (core.State, error) {
 	var state core.State
@@ -254,6 +367,9 @@ func (s *Store) Restore(path string) (core.State, error) {
 	}
 	if state.Poll < 5 || state.Poll > 120 {
 		return state, fmt.Errorf("backup contains an unsupported polling interval")
+	}
+	if err := core.ValidateProductState(state); err != nil {
+		return state, fmt.Errorf("backup application state is invalid: %w", err)
 	}
 	s.dll.NewProc("sqlite3_finalize").Call(stmt)
 	stmt = 0
